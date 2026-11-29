@@ -36,6 +36,7 @@ pub struct Args {
 
 struct Engine {
     registry: ProxyRegistry,
+    udp_flows: Arc<Semaphore>,
     node: Node,
 }
 
@@ -157,6 +158,7 @@ pub async fn run(args: Args) -> Result<()> {
         .context("node index outside subscription")?;
     let engine = Arc::new(Engine {
         registry: ProxyRegistry::default_resolver()?,
+        udp_flows: Arc::new(Semaphore::new(48)),
         node,
     });
     ensure!(
@@ -173,7 +175,27 @@ pub async fn run(args: Args) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let permit = permits.clone().acquire_owned().await?;
-        let (client, _) = listener.accept().await?;
+        let (client, _) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                ) =>
+            {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let engine = engine.clone();
         tokio::spawn(async move {
             let _permit = permit;

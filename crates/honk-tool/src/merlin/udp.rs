@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tokio::{
     net::UdpSocket,
     sync::mpsc,
@@ -9,6 +12,34 @@ use tokio::{
 
 const IDLE: Duration = Duration::from_secs(90);
 const MAX_TARGETS: usize = 16;
+
+// Coarse monotonic timestamps let both traffic directions renew a lease without a timer per packet.
+struct Activity {
+    start: Instant,
+    last_ms: AtomicU64,
+}
+impl Activity {
+    fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+    fn touch(&self) {
+        self.last_ms
+            .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    async fn expired(&self, idle: Duration) {
+        loop {
+            let last = self.last_ms.load(Ordering::Relaxed);
+            let end = self.start + Duration::from_millis(last) + idle;
+            if end <= Instant::now() {
+                return;
+            }
+            sleep_until(end).await;
+        }
+    }
+}
 
 // Replies are addressed with the peer reported by the real upstream transport.
 fn header(peer: SocketAddr) -> Vec<u8> {
@@ -33,6 +64,7 @@ async fn flow(
     client: SocketAddr,
     target: Target,
     mut input: mpsc::Receiver<Vec<u8>>,
+    association: Arc<Activity>,
 ) -> Result<()> {
     let upstream = timeout(
         DIAL,
@@ -41,9 +73,11 @@ async fn flow(
             .dial_udp_transport(&engine.node, target.addr, target.name.as_deref(), DIAL),
     )
     .await??;
+    let activity = Activity::new();
     let send = async {
         while let Some(body) = input.recv().await {
             timeout(DIAL, upstream.send_packet_confirmed(&body)).await??;
+            activity.touch();
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -54,11 +88,13 @@ async fn flow(
             let mut msg = header(peer);
             msg.extend_from_slice(&buf[..n]);
             socket.send_to(&msg, client).await?;
+            activity.touch();
+            association.touch();
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())
     };
-    tokio::select! {v=send=>v,v=receive=>v}
+    tokio::select! {v=send=>v,v=receive=>v,_=activity.expired(Duration::from_secs(45))=>Ok(())}
 }
 
 pub(super) async fn associate(
@@ -79,23 +115,25 @@ pub(super) async fn associate(
     let mut tasks = JoinSet::new();
     let mut buf = vec![0; 65535];
     let mut end = [0u8; 1];
-    let mut deadline = Instant::now() + IDLE;
+    let activity = Arc::new(Activity::new());
     loop {
         tokio::select! {
             _=control.read(&mut end)=>return Ok(()),
-            _=sleep_until(deadline)=>return Ok(()),
+            _=activity.expired(IDLE)=>return Ok(()),
             Some(_)=tasks.join_next(), if !tasks.is_empty()=>{targets.retain(|_,tx| !tx.is_closed());}
             recv=socket.recv_from(&mut buf)=>{
                 let (n,src)=recv?;
                 if src.ip()!=ip || (client_port!=0&&src.port()!=client_port) || n<4 || buf[..3]!=[0,0,0] {continue;}
                 let Ok((target,used))=Target::decode(&buf[3..n]) else {continue;};
                 if target.addr.port()==0 {continue;}
-                client_port=src.port(); deadline=Instant::now()+IDLE;
+                client_port=src.port(); activity.touch();
                 if !targets.contains_key(&target) {
                     targets.retain(|_,tx| !tx.is_closed());
                     if targets.len()>=MAX_TARGETS {continue;}
-                    let (tx,rx)=mpsc::channel(4);
-                    tasks.spawn(flow(engine.clone(),socket.clone(),src,target.clone(),rx));
+                    let Ok(permit)=engine.udp_flows.clone().try_acquire_owned() else {continue;};
+                    let (tx,rx)=mpsc::channel(2);
+                    let work=flow(engine.clone(),socket.clone(),src,target.clone(),rx,activity.clone());
+                    tasks.spawn(async move {let _permit=permit; work.await});
                     targets.insert(target.clone(),tx);
                 }
                 if let Ok(permit)=targets[&target].try_reserve() {

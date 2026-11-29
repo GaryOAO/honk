@@ -17,6 +17,8 @@ jobs:
         env:
           HONK_MERLIN_AX86U: '1'
         run: bash ci/build-musl.sh honk-tool --locked
+      - name: Test the built ingress with synthetic loopback peers
+        run: python3 ci/test-merlin.py target/aarch64-unknown-linux-musl/release/honk-tool
       - name: Package
         run: |
           mkdir artifact
