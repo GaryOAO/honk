@@ -91,6 +91,7 @@ use tracing::{debug, error, info, trace, warn};
 mod commands;
 
 pub use client::ControlClient;
+pub use sockets::get_original_dst;
 pub(crate) use commands::{ControlCommand, ReloadOutcome, ReloadReply};
 use connection::*;
 use probers::*;

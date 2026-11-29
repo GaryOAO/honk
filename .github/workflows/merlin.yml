@@ -19,6 +19,8 @@ jobs:
         run: bash ci/build-musl.sh honk-tool --locked
       - name: Test the built ingress with synthetic loopback peers
         run: python3 ci/test-merlin.py target/aarch64-unknown-linux-musl/release/honk-tool
+      - name: Exercise real netfilter original destinations in an isolated namespace
+        run: sudo unshare --net python3 ci/test-merlin-redirect.py target/aarch64-unknown-linux-musl/release/honk-tool
       - name: Package
         run: |
           mkdir artifact

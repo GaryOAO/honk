@@ -1225,7 +1225,8 @@ fn sockaddr_to_std(addr: &libc::sockaddr_storage, len: libc::socklen_t) -> io::R
     }
 }
 
-pub(super) fn get_original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddr> {
+/// Read the kernel's saved TCP destination before netfilter redirection.
+pub fn get_original_dst(stream: &TcpStream) -> anyhow::Result<SocketAddr> {
     #[cfg(target_os = "linux")]
     {
         if stream.local_addr()?.is_ipv4() {

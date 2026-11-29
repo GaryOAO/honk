@@ -29,9 +29,18 @@ pub struct Args {
     /// Index of the chosen outbound in the parsed subscription (starting at zero).
     #[arg(long)]
     node_index: usize,
-    /// Local SOCKS5 port.
+    /// Local listener port.
     #[arg(long, default_value_t = 17890)]
     port: u16,
+    /// Accept a netfilter-redirected IPv4 TCP connection to this exact public destination.
+    #[arg(long)]
+    redirect_target: Option<std::net::SocketAddrV4>,
+    /// Router LAN address for a single-client REDIRECT test (loopback by default).
+    #[arg(long, requires_all = ["redirect_target", "redirect_from"])]
+    redirect_bind: Option<Ipv4Addr>,
+    /// Accept only this LAN client on the REDIRECT test socket.
+    #[arg(long, requires = "redirect_bind")]
+    redirect_from: Option<Ipv4Addr>,
 }
 
 struct Engine {
@@ -147,6 +156,34 @@ async fn serve(mut client: TcpStream, engine: Arc<Engine>) -> Result<()> {
     Ok(())
 }
 
+fn public_unicast(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
+        || a >= 224
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 198 && (b == 18 || b == 19))
+        || (a == 192 && ((b == 0 && c == 0) || (b == 88 && c == 99))))
+}
+
+async fn relay_redirect(
+    mut client: TcpStream,
+    engine: Arc<Engine>,
+    expected: SocketAddr,
+) -> Result<()> {
+    let dest = honk_core::control::get_original_dst(&client)?;
+    ensure!(
+        dest == expected && dest != client.local_addr()?,
+        "unexpected original destination"
+    );
+    let mut out = timeout(DIAL, engine.registry.dial(&engine.node, dest, None, DIAL)).await??;
+    tokio::io::copy_bidirectional(&mut client, &mut out.stream).await?;
+    Ok(())
+}
+
 pub async fn run(args: Args) -> Result<()> {
     let contents = std::fs::read_to_string(&args.source).context("read router subscription")?;
     let nodes =
@@ -165,9 +202,30 @@ pub async fn run(args: Args) -> Result<()> {
         engine.registry.find(engine.node.protocol()).is_some(),
         "node protocol unavailable in build"
     );
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, args.port)).await?;
+    let bind = args.redirect_bind.unwrap_or(Ipv4Addr::LOCALHOST);
+    let allowed_peer = args.redirect_from.unwrap_or(Ipv4Addr::LOCALHOST);
+    if let Some(target) = args.redirect_target {
+        ensure!(
+            target.port() != 0 && public_unicast(*target.ip()),
+            "public IPv4 target required"
+        );
+        ensure!(
+            bind.is_loopback() || bind.is_private(),
+            "loopback or private LAN bind required"
+        );
+        ensure!(
+            allowed_peer.is_loopback() || allowed_peer.is_private(),
+            "loopback or private LAN peer required"
+        );
+    }
+    let listener = TcpListener::bind((bind, args.port)).await?;
     eprintln!(
-        "Merlin SOCKS5 {} node index {} protocol {}",
+        "Merlin {} {} node index {} protocol {}",
+        if args.redirect_target.is_some() {
+            "REDIRECT"
+        } else {
+            "SOCKS5"
+        },
         listener.local_addr()?,
         args.node_index,
         engine.node.protocol().as_str()
@@ -175,7 +233,7 @@ pub async fn run(args: Args) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let permit = permits.clone().acquire_owned().await?;
-        let (client, _) = match listener.accept().await {
+        let (client, peer) = match listener.accept().await {
             Ok(accepted) => accepted,
             Err(error)
                 if matches!(
@@ -196,10 +254,17 @@ pub async fn run(args: Args) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         };
+        if args.redirect_target.is_some() && peer.ip() != IpAddr::V4(allowed_peer) {
+            continue;
+        }
         let engine = engine.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = serve(client, engine).await;
+            if let Some(target) = args.redirect_target {
+                let _ = relay_redirect(client, engine, target.into()).await;
+            } else {
+                let _ = serve(client, engine).await;
+            }
         });
     }
 }
