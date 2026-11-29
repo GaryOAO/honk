@@ -183,6 +183,12 @@ if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 fi
 
+target_features=+crt-static
+if [[ "${HONK_MERLIN_AX86U:-0}" == 1 ]]; then
+  [[ "$target" == aarch64-unknown-linux-musl && "$pkg" == honk-tool ]] || exit 2
+  target_features+=,+aes,+sha2,+crc
+fi
+
 # Build the Alpine 3.24 builder image on demand, keyed by Dockerfile + rust-toolchain.toml.
 rust_toolchain=$(sed -n 's/^channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$repo_root/rust-toolchain.toml")
 if [[ -z "$rust_toolchain" ]]; then
@@ -235,7 +241,7 @@ fi
   "${extra_env[@]}" \
   -e "HOME=/tmp" \
   -e "CARGO_TERM_COLOR=${CARGO_TERM_COLOR:-auto}" \
-  -e "CARGO_TARGET_${target_env_key}_RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=no" \
+  -e "CARGO_TARGET_${target_env_key}_RUSTFLAGS=-C target-feature=$target_features -C link-self-contained=no" \
   -e "GIT_CONFIG_COUNT=1" \
   -e "GIT_CONFIG_KEY_0=safe.directory" \
   -e "GIT_CONFIG_VALUE_0=*" \
