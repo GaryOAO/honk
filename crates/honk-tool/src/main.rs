@@ -9,6 +9,7 @@
 mod bpf;
 mod diagnose;
 mod geo;
+mod merlin;
 mod sub;
 
 use clap::{Parser, Subcommand};
@@ -27,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve a bounded local SOCKS5 listener using real HONK outbounds, without eBPF.
+    Merlin(merlin::Args),
     /// Fetch a subscription and probe every node: server families, per-family
     /// proxy connectivity, and proxied latency.
     Sub(sub::SubArgs),
@@ -51,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
     let cli = Cli::parse();
     match cli.command {
+        Command::Merlin(args) => merlin::run(args).await,
         Command::Sub(args) => sub::run(args).await,
         Command::Bpf(args) => bpf::run(args).await,
         Command::Diagnose(args) => diagnose::run(args).await,
