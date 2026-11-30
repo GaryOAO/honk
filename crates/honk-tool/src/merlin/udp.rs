@@ -66,13 +66,17 @@ async fn flow(
     mut input: mpsc::Receiver<Vec<u8>>,
     association: Arc<Activity>,
 ) -> Result<()> {
+    let recovered = engine.outbound_target(&target)?;
+    let synthetic = engine.resolver.is_some()
+        && target.name.is_none()
+        && fakeip::slot(target.addr.ip()).is_some();
     let upstream = timeout(
         DIAL,
         engine.registry.dial_udp_transport_runtime(
             engine.generation.clone(),
             engine.node_id,
-            target.addr,
-            target.name.as_deref(),
+            recovered.addr,
+            recovered.name.as_deref(),
             DIAL,
         ),
     )
@@ -89,7 +93,15 @@ async fn flow(
         let mut buf = vec![0; 65535];
         loop {
             let (n, peer) = upstream.recv_packet(&mut buf).await?;
-            let mut msg = header(peer);
+            let reply_peer = if synthetic {
+                if peer.port() != target.addr.port() {
+                    continue;
+                }
+                target.addr
+            } else {
+                peer
+            };
+            let mut msg = header(reply_peer);
             msg.extend_from_slice(&buf[..n]);
             socket.send_to(&msg, client).await?;
             activity.touch();

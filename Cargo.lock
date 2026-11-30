@@ -1730,6 +1730,7 @@ dependencies = [
  "honk-outbound",
  "libc",
  "tempfile",
+ "socket2",
  "tokio",
  "tracing-subscriber",
  "url",

@@ -16,6 +16,10 @@ use tokio::{
     time::timeout,
 };
 
+mod dns;
+mod fakeip;
+#[cfg(target_os = "linux")]
+mod pinned;
 mod udp;
 
 const DIAL: Duration = Duration::from_secs(10);
@@ -26,6 +30,14 @@ pub struct Args {
     /// Local Clash subscription file. Credentials stay on the router.
     #[arg(long)]
     source: PathBuf,
+    #[command(flatten)]
+    dns: dns::Options,
+    /// Receive TCP/UDP for one original destination using Linux transparent sockets.
+    #[arg(long, requires_all = ["pinned_peer", "fakeip_dns_port"], conflicts_with = "redirect_target")]
+    pinned_target: Option<SocketAddr>,
+    /// Exact source IP and port admitted by the optional transparent sockets.
+    #[arg(long, requires = "pinned_target")]
+    pinned_peer: Option<SocketAddr>,
     /// Index of the chosen outbound in the parsed subscription (starting at zero).
     #[arg(long)]
     node_index: usize,
@@ -48,12 +60,71 @@ struct Engine {
     udp_flows: Arc<Semaphore>,
     generation: Arc<OutboundRuntimeRegistry>,
     node_id: uuid::Uuid,
+    resolver: Option<Arc<dns::Resolver>>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct Target {
     addr: SocketAddr,
     name: Option<String>,
+}
+
+impl Engine {
+    fn outbound_target(&self, target: &Target) -> Result<Target> {
+        let Some(resolver) = &self.resolver else {
+            return Ok(target.clone());
+        };
+        let ip = match &target.name {
+            Some(name) => match name.parse::<IpAddr>() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    ensure!(
+                        !dns::local_name(&name.trim_end_matches('.').to_ascii_lowercase()),
+                        "local hostname refused"
+                    );
+                    return Ok(target.clone());
+                }
+            },
+            None => target.addr.ip(),
+        };
+        if let Some(id) = fakeip::slot(ip) {
+            return Ok(Target {
+                addr: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), target.addr.port()),
+                name: Some(resolver.name(id)?),
+            });
+        }
+        ensure!(eligible(ip), "reserved destination refused");
+        Ok(Target {
+            addr: SocketAddr::new(ip, target.addr.port()),
+            name: None,
+        })
+    }
+    async fn dial(&self, target: &Target) -> Result<honk_outbound::proxy::ProxyStream> {
+        let out = self.outbound_target(target)?;
+        timeout(
+            DIAL,
+            self.registry.dial_runtime(
+                self.generation.clone(),
+                self.node_id,
+                out.addr,
+                out.name.as_deref(),
+                DIAL,
+            ),
+        )
+        .await?
+    }
+}
+fn eligible(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => public_unicast(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => public_unicast(v4),
+            None => {
+                v6.segments()[0] & 0xe000 == 0x2000
+                    && !(v6.segments()[0] == 0x2001 && v6.segments()[1] == 0xdb8)
+            }
+        },
+    }
 }
 
 impl Target {
@@ -137,18 +208,7 @@ async fn serve(mut client: TcpStream, engine: Arc<Engine>) -> Result<()> {
     let (cmd, target) = timeout(DIAL, request(&mut client)).await??;
     match cmd {
         1 => {
-            let out = timeout(
-                DIAL,
-                engine.registry.dial_runtime(
-                    engine.generation.clone(),
-                    engine.node_id,
-                    target.addr,
-                    target.name.as_deref(),
-                    DIAL,
-                ),
-            )
-            .await;
-            let Ok(Ok(mut out)) = out else {
+            let Ok(mut out) = engine.dial(&target).await else {
                 reply(&mut client, 1, 0).await?;
                 bail!("outbound dial failed");
             };
@@ -184,13 +244,12 @@ async fn relay_redirect(
         dest == expected && dest != client.local_addr()?,
         "unexpected original destination"
     );
-    let mut out = timeout(
-        DIAL,
-        engine
-            .registry
-            .dial_runtime(engine.generation.clone(), engine.node_id, dest, None, DIAL),
-    )
-    .await??;
+    let mut out = engine
+        .dial(&Target {
+            addr: dest,
+            name: None,
+        })
+        .await?;
     tokio::io::copy_bidirectional(&mut client, &mut out.stream).await?;
     Ok(())
 }
@@ -210,6 +269,7 @@ pub async fn run(args: Args) -> Result<()> {
         udp_flows: Arc::new(Semaphore::new(48)),
         generation: Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node))?),
         node_id: node.id,
+        resolver: dns::Resolver::create(&args.dns)?,
     });
     ensure!(
         engine.registry.find(protocol).is_some(),
@@ -219,7 +279,10 @@ pub async fn run(args: Args) -> Result<()> {
     let allowed_peer = args.redirect_from.unwrap_or(Ipv4Addr::LOCALHOST);
     if let Some(target) = args.redirect_target {
         ensure!(
-            target.port() != 0 && public_unicast(*target.ip()),
+            target.port() != 0
+                && (public_unicast(*target.ip())
+                    || (engine.resolver.is_some()
+                        && fakeip::slot((*target.ip()).into()).is_some())),
             "public IPv4 target required"
         );
         ensure!(
@@ -232,6 +295,38 @@ pub async fn run(args: Args) -> Result<()> {
         );
     }
     let listener = TcpListener::bind((bind, args.port)).await?;
+    let dns_sockets = if let Some(port) = args.dns.fakeip_dns_port {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+        let udp = tokio::net::UdpSocket::bind(tcp.local_addr()?).await?;
+        Some((tcp, udp))
+    } else {
+        None
+    };
+    let services = async {
+        let dns = async {
+            if let (Some((tcp, udp)), Some(resolver)) = (dns_sockets, engine.resolver.clone()) {
+                resolver.serve(tcp, udp).await
+            } else {
+                std::future::pending().await
+            }
+        };
+        let fixed = async {
+            if let (Some(target), Some(peer)) = (args.pinned_target, args.pinned_peer) {
+                #[cfg(target_os = "linux")]
+                {
+                    pinned::serve(engine.clone(), target, peer).await
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (target, peer);
+                    bail!("transparent sockets require Linux")
+                }
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::try_join!(dns, fixed).map(|_| ())
+    };
     eprintln!(
         "Merlin {} {} node index {} protocol {}",
         if args.redirect_target.is_some() {
@@ -243,6 +338,18 @@ pub async fn run(args: Args) -> Result<()> {
         args.node_index,
         protocol.as_str()
     );
+    tokio::select! {
+        result=services => result,
+        result=accept(listener,engine.clone(),args.redirect_target,allowed_peer) => result
+    }
+}
+
+async fn accept(
+    listener: TcpListener,
+    engine: Arc<Engine>,
+    redirect: Option<std::net::SocketAddrV4>,
+    allowed_peer: Ipv4Addr,
+) -> Result<()> {
     let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {
         let permit = permits.clone().acquire_owned().await?;
@@ -267,13 +374,13 @@ pub async fn run(args: Args) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         };
-        if args.redirect_target.is_some() && peer.ip() != IpAddr::V4(allowed_peer) {
+        if redirect.is_some() && peer.ip() != IpAddr::V4(allowed_peer) {
             continue;
         }
         let engine = engine.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(target) = args.redirect_target {
+            if let Some(target) = redirect {
                 let _ = relay_redirect(client, engine, target.into()).await;
             } else {
                 let _ = serve(client, engine).await;
