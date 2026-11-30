@@ -117,6 +117,11 @@ impl RoutingProjectionSnapshot {
         self.generation
     }
 
+    #[cfg(feature = "merlin-netfilter")]
+    pub(crate) fn client_router(&self) -> &Router {
+        &self.matcher
+    }
+
     pub(crate) fn bitmap_for(&self, domain: &str) -> Option<DomainRouting> {
         self.matcher.domain_bitmap(domain)
     }

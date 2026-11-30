@@ -5,7 +5,7 @@ use crate::dns::{
     query::{QueryContext, parse_name},
 };
 use anyhow::{Result, ensure};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 fn host(wire: &[u8]) -> Option<String> {
@@ -36,7 +36,7 @@ fn field(packet: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_be_bytes(v.try_into()?))
 }
 
-fn positive(packet: &[u8], name: &str, kind: u16) -> Result<bool> {
+fn addresses(packet: &[u8], name: &str, kind: u16) -> Result<Vec<IpAddr>> {
     let count = field(packet, 6)?;
     ensure!(
         field(packet, 4)? == 1 && count <= 1024,
@@ -50,7 +50,7 @@ fn positive(packet: &[u8], name: &str, kind: u16) -> Result<bool> {
         "DNS question mismatch"
     );
     let mut cursor = end + 4;
-    let mut owners = HashSet::new();
+    let mut owners = HashMap::<String, Vec<IpAddr>>::new();
     let mut aliases = HashMap::new();
     for _ in 0..count {
         let (owner, rr) = parse_name(packet, cursor)?;
@@ -73,9 +73,9 @@ fn positive(packet: &[u8], name: &str, kind: u16) -> Result<bool> {
                 IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[data..cursor])?))
             };
             if super::synthetic(ip) || !super::internet_destination(SocketAddr::new(ip, 1)) {
-                return Ok(false);
+                return Ok(Vec::new());
             }
-            owners.insert(owner);
+            owners.entry(owner).or_default().push(ip);
         } else if ty == 5 {
             let (alias, end) = parse_name(packet, data)?;
             ensure!(end == cursor, "invalid CNAME");
@@ -89,13 +89,19 @@ fn positive(packet: &[u8], name: &str, kind: u16) -> Result<bool> {
         if let Some(next) = aliases.get(current) {
             current = next
         } else {
-            return Ok(owners.contains(current));
+            return Ok(owners.remove(current).unwrap_or_default());
         }
     }
     anyhow::bail!("cyclic DNS alias")
 }
 
-pub(crate) async fn rewrite(leases: &Leases, raw: &[u8], reply: &[u8]) -> Result<Option<Vec<u8>>> {
+pub(crate) async fn rewrite(
+    leases: &Leases,
+    router: &crate::routing::Router,
+    source: Option<IpAddr>,
+    raw: &[u8],
+    reply: &[u8],
+) -> Result<Option<Vec<u8>>> {
     let query = QueryContext::parse(raw)?;
     ensure!(
         field(raw, 4)? == 1 && query.qclass().is_some_and(|x| x.get() == 1),
@@ -110,6 +116,7 @@ pub(crate) async fn rewrite(leases: &Leases, raw: &[u8], reply: &[u8]) -> Result
     }
     let kind = query.qtype().context("missing query type")?.get();
     let mut empty = make_empty_response(raw, &query);
+    empty[3] &= !0x20;
     ensure!(reply.len() >= 12, "short DNS response");
     if reply[2] & 2 != 0 {
         empty[2] |= 2;
@@ -144,10 +151,34 @@ pub(crate) async fn rewrite(leases: &Leases, raw: &[u8], reply: &[u8]) -> Result
         wire[3] &= !0x20;
         return Ok(Some(wire));
     }
-    if !positive(reply, &name, kind)? {
+    let ips = addresses(reply, &name, kind)?;
+    if ips.is_empty() {
         return Ok(Some(empty));
     }
+    if let Some(direct) = &leases.direct_group
+        && ips.iter().all(|ip| {
+            let input = crate::routing::ConnectionInfo {
+                domain: Some(name.clone()),
+                dst_ip: *ip,
+                dst_port: 443,
+                src_ip: source.unwrap_or(Ipv4Addr::LOCALHOST.into()),
+                src_port: 0,
+                protocol: "tcp",
+                process_name: None,
+                mac: None,
+                dscp: None,
+            };
+            let action = router
+                .route_full(&input)
+                .map_or_else(|| router.fallback(), |hit| hit.action);
+            action.outbound == *direct || action.outbound == "direct"
+        })
+    {
+        return Ok(None);
+    }
     let ip = leases.assign(name, kind == 28).await?;
-    Ok(Some(make_address_response(raw, &query, &[ip], 60)))
+    let mut wire = make_address_response(raw, &query, &[ip], 60);
+    wire[3] &= !0x20;
+    Ok(Some(wire))
 }
 use anyhow::Context;

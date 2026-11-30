@@ -68,9 +68,11 @@ struct Request {
     reply: oneshot::Sender<u16>,
 }
 pub(crate) struct Leases {
+    _locks: (std::fs::File, Option<std::fs::File>),
     names: Arc<RwLock<Names>>,
     requests: mpsc::Sender<Request>,
     trusted: HashSet<String>,
+    pub(super) direct_group: Option<String>,
 }
 
 impl Leases {
@@ -191,6 +193,11 @@ pub(crate) fn initialize() -> Result<()> {
             names.insert(id, std::str::from_utf8(&plain)?.into())?;
         }
     }
+    let direct_group = match std::fs::read_to_string(dir.join("direct-group")) {
+        Ok(value) => Some(value.trim().to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let trusted = std::fs::read_to_string(dir.join("trusted"))?
         .lines()
         .filter(|s| !s.is_empty())
@@ -202,7 +209,6 @@ pub(crate) fn initialize() -> Result<()> {
     std::thread::Builder::new()
         .name("merlin-leases".into())
         .spawn(move || {
-            let _exclusive_owners = (lock, legacy);
             while let Some(first) = rx.blocking_recv() {
                 let mut batch = vec![first];
                 while batch.len() < 64 {
@@ -210,6 +216,20 @@ pub(crate) fn initialize() -> Result<()> {
                     batch.push(next);
                 }
                 if let Err(e) = commit(&mut db, &cipher, &writer_names, batch) {
+                    if e.downcast_ref::<rusqlite::Error>()
+                        .and_then(|error| error.sqlite_error_code())
+                        .is_some_and(|code| {
+                            matches!(
+                                code,
+                                rusqlite::ErrorCode::DatabaseBusy
+                                    | rusqlite::ErrorCode::DatabaseLocked
+                                    | rusqlite::ErrorCode::DiskFull
+                            )
+                        })
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
                     tracing::error!(error=%e, "lease store unavailable; refusing new mappings");
                     break;
                 }
@@ -219,7 +239,9 @@ pub(crate) fn initialize() -> Result<()> {
         .set(Leases {
             names,
             requests: tx,
+            _locks: (lock, legacy),
             trusted,
+            direct_group,
         })
         .map_err(|_| anyhow::anyhow!("lease store initialized twice"))
 }

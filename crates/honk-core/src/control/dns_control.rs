@@ -333,6 +333,12 @@ impl DnsController {
                     if let Some(store) = crate::control::merlin_netfilter::leases::store() {
                         match crate::control::merlin_netfilter::dns::rewrite(
                             store,
+                            admission
+                                .runtime
+                                .runtime()
+                                .routing_projection()
+                                .client_router(),
+                            metadata.source_ip(),
                             data,
                             answer.wire(),
                         )
