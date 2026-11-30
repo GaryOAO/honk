@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 
+from merlin_lease_fixture import provision_witness
+
 binary = str(Path(sys.argv[1]).resolve())
 port = 17443
 wan4, wan6 = "93.184.216.34", "2606:4700::1234"
@@ -130,6 +132,9 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     with sqlite3.connect(store / "names.db") as db:
         db.executescript("CREATE TABLE identity(version INTEGER PRIMARY KEY,key_sha256 BLOB,first_slot INTEGER); CREATE TABLE leases(slot INTEGER PRIMARY KEY,sealed BLOB);")
         db.execute("INSERT INTO identity VALUES(1,?,8192)", (hashlib.sha256(key).digest(),))
+    witness = Path(tmp, "witness")
+    witness.mkdir(mode=0o700)
+    provision_witness(store, witness, key)
     hosts = Path(tmp, "hosts.txt")
     hosts.write_text(f"full:leased.example {wan4} {wan6}\nfull:denied.example {wan4} {wan6}\n")
     def lookup(name, kind):
@@ -177,7 +182,8 @@ experimental {{
     }}
 }}
 """)
-    engine = subprocess.Popen([binary, "-c", str(cfg)], cwd=tmp, env=dict(os.environ, HONK_MERLIN_LEASE_DIR=str(store)))
+    engine = subprocess.Popen([binary, "-c", str(cfg)], cwd=tmp, env=dict(os.environ,
+                              HONK_MERLIN_LEASE_DIR=str(store), HONK_MERLIN_LEASE_WITNESS_DIR=str(witness)))
     cleanup.callback(engine.wait)
     cleanup.callback(engine.terminate)
     for _ in range(120):

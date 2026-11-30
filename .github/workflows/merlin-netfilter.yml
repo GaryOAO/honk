@@ -19,7 +19,7 @@ jobs:
       - name: Verify LAN to WAN transport in isolated IPv4 and IPv6 networks
         run: sudo unshare --net --mount --propagation private python3 ci/test-merlin-netfilter.py target/aarch64-unknown-linux-musl/release/honk-core
       - name: Verify encrypted leases, restart, sinkholes and DNS fail-closed behavior
-        run: sudo unshare --net python3 ci/test-merlin-leases.py target/aarch64-unknown-linux-musl/release/honk-core
+        run: sudo unshare --net --mount --propagation private python3 ci/test-merlin-leases.py target/aarch64-unknown-linux-musl/release/honk-core
       - name: Package the verified core and its matching standard dashboard
         run: |
           source .github/ci/pins.env

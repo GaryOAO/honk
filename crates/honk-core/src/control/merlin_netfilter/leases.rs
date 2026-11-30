@@ -1,4 +1,5 @@
 //! Permanent paired addresses, published only after SQLite commits the encrypted names.
+mod witness;
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
@@ -116,6 +117,10 @@ fn private(path: &Path, dir: bool) -> Result<()> {
 
 pub(crate) fn initialize() -> Result<()> {
     let Some(path) = std::env::var_os("HONK_MERLIN_LEASE_DIR") else {
+        ensure!(
+            std::env::var_os("HONK_MERLIN_LEASE_WITNESS_DIR").is_none(),
+            "lease witness requires a lease directory"
+        );
         return Ok(());
     };
     let dir = Path::new(&path);
@@ -166,6 +171,10 @@ pub(crate) fn initialize() -> Result<()> {
     } else {
         None
     };
+    let witness_dir = std::env::var_os("HONK_MERLIN_LEASE_WITNESS_DIR")
+        .context("an independent witness directory is required for the lease store")?;
+    let (mut witness, mut prefix) =
+        witness::Witness::open(Path::new(&witness_dir), dir, &key, first)?;
     let mut names = Names {
         first,
         ..Names::default()
@@ -191,8 +200,12 @@ pub(crate) fn initialize() -> Result<()> {
                 )
                 .map_err(|_| anyhow::anyhow!("lease authentication failed"))?;
             names.insert(id, std::str::from_utf8(&plain)?.into())?;
+            prefix.append(id, &sealed);
+            witness.check_prefix(prefix)?;
         }
     }
+    // A crash can leave committed, unpublished rows beyond the witnessed prefix.
+    witness.advance(prefix)?;
     let direct_group = match std::fs::read_to_string(dir.join("direct-group")) {
         Ok(value) => Some(value.trim().to_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -215,7 +228,7 @@ pub(crate) fn initialize() -> Result<()> {
                     let Ok(next) = rx.try_recv() else { break };
                     batch.push(next);
                 }
-                if let Err(e) = commit(&mut db, &cipher, &writer_names, batch) {
+                if let Err(e) = commit(&mut db, &cipher, &writer_names, &mut witness, batch) {
                     if e.downcast_ref::<rusqlite::Error>()
                         .and_then(|error| error.sqlite_error_code())
                         .is_some_and(|code| {
@@ -230,8 +243,8 @@ pub(crate) fn initialize() -> Result<()> {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     }
-                    tracing::error!(error=%e, "lease store unavailable; refusing new mappings");
-                    break;
+                    tracing::error!(error=%e, "lease writer failed; stopping HONK for supervised recovery");
+                    std::process::exit(1);
                 }
             }
         })?;
@@ -250,8 +263,10 @@ fn commit(
     db: &mut Connection,
     cipher: &Aes256Gcm,
     names: &RwLock<Names>,
+    witness: &mut witness::Witness,
     batch: Vec<Request>,
 ) -> Result<()> {
+    let mut next_prefix = witness.published();
     let mut inserted: Vec<(u16, Arc<str>)> = Vec::new();
     let mut responses = Vec::with_capacity(batch.len());
     let txn = db.transaction()?;
@@ -288,6 +303,7 @@ fn commit(
                     "INSERT INTO leases(slot,sealed) VALUES(?1,?2)",
                     params![id, sealed],
                 )?;
+                next_prefix.append(id, &sealed);
                 inserted.push((id, request.name));
                 id
             };
@@ -295,6 +311,7 @@ fn commit(
         }
     }
     txn.commit()?;
+    witness.publish_committed(next_prefix)?;
     let mut current = names.write();
     for (id, name) in inserted {
         current.insert(id, name)?;
