@@ -267,7 +267,8 @@ impl ControlPlaneHandle {
 
                 // Skip sniffing when the datapath already made a final decision.
                 // In ip mode we always dial by original_dst.
-                let mut skip_sniff = matches!(dial_mode, DialMode::Ip);
+                let mapped = merlin_netfilter::mapped_name(original_dst.ip())?;
+                let mut skip_sniff = mapped.is_some() || matches!(dial_mode, DialMode::Ip);
                 if let Some(ref ho) = handoff {
                     let final_handoff = matches!(
                         ho.outbound,
@@ -301,14 +302,20 @@ impl ControlPlaneHandle {
                     debug!("SNI sniffed domain: {}", domain);
                 }
                 observation.tcp_sniffed(&sniff_result, handoff.as_ref());
-                let (domain, domain_verified, domain_verification) = self
-                    .apply_domain_reality_check(
-                        dial_mode,
-                        sniffed_domain,
-                        original_dst.ip(),
-                        client_addr,
-                    )
-                    .await;
+                let (dial_mode, domain, domain_verified, domain_verification) =
+                    if let Some(name) = mapped {
+                        (DialMode::Domain, Some(name), true, "synthetic_lease")
+                    } else {
+                        let (domain, verified, method) = self
+                            .apply_domain_reality_check(
+                                dial_mode,
+                                sniffed_domain,
+                                original_dst.ip(),
+                                client_addr,
+                            )
+                            .await;
+                        (dial_mode, domain, verified, method)
+                    };
 
                 if !skip_sniff && let Some(ref ho) = handoff {
                     let cache_key = (original_dst, ho.outbound);

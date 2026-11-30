@@ -859,6 +859,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let mock_mode = cli.mock_ebpf || cfg!(not(feature = "ebpf"));
     // Everything else in `run` drops before it.
     let _instance_lock = instance_lock(mock_mode)?;
+    #[cfg(all(
+        feature = "merlin-netfilter",
+        target_os = "linux",
+        not(feature = "ebpf")
+    ))]
+    control::merlin_netfilter::leases::initialize()?;
     #[cfg(feature = "native-api")]
     let mut database = None;
     let startup = (|| -> anyhow::Result<_> {

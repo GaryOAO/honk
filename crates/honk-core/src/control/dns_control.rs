@@ -328,7 +328,30 @@ impl DnsController {
                 }
             };
             match self.project_answer(&admission.runtime, outcome).await {
-                Ok(answer) => return answer,
+                Ok(answer) => {
+                    #[cfg(feature = "merlin-netfilter")]
+                    if let Some(store) = crate::control::merlin_netfilter::leases::store() {
+                        match crate::control::merlin_netfilter::dns::rewrite(
+                            store,
+                            data,
+                            answer.wire(),
+                        )
+                        .await
+                        {
+                            Ok(Some(wire)) => {
+                                let mut answer = answer;
+                                match &mut answer.0 {
+                                    Ok(outcome) => outcome.set_client_wire(wire),
+                                    Err(response) => *response = wire,
+                                }
+                                return answer;
+                            }
+                            Ok(None) => {}
+                            Err(_) => break 'failed build_dns_servfail(data),
+                        }
+                    }
+                    return answer;
+                }
                 Err(error) => {
                     crate::observe::flows::dns::decision("cancelled", Some("runtime_retired"));
                     tracing::debug!(%error, "DNS projection wait cancelled with runtime retirement");

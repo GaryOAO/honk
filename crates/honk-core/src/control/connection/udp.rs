@@ -237,7 +237,9 @@ impl ControlPlaneHandle {
             handoff.as_ref(),
             !MERLIN_NETFILTER && raw_dns_route.is_none(),
         );
-        let skip_sniff = matches!(dial_mode, DialMode::Ip)
+        let mapped = merlin_netfilter::mapped_name(original_dst.ip())?;
+        let skip_sniff = mapped.is_some()
+            || matches!(dial_mode, DialMode::Ip)
             || handoff.as_ref().is_some_and(|ho| {
                 ho.must != 0
                     || matches!(
@@ -282,9 +284,16 @@ impl ControlPlaneHandle {
             outcome.into_domain()
         };
         observation.udp_sniffed(quic_domain.as_deref(), handoff.as_ref());
-        let (quic_domain, domain_verified, domain_verification) = self
-            .apply_domain_reality_check(dial_mode, quic_domain, original_dst.ip(), client_addr)
-            .await;
+        let (dial_mode, quic_domain, domain_verified, domain_verification) = if let Some(name) =
+            mapped
+        {
+            (DialMode::Domain, Some(name), true, "synthetic_lease")
+        } else {
+            let (domain, verified, method) = self
+                .apply_domain_reality_check(dial_mode, quic_domain, original_dst.ip(), client_addr)
+                .await;
+            (dial_mode, domain, verified, method)
+        };
 
         let route_started_at = std::time::Instant::now();
         observation.routing_started();

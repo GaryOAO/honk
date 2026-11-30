@@ -20,7 +20,7 @@ use nfqueue_runtime::{
 #[cfg(feature = "ebpf")]
 use nfqueue_runtime::{NfqueueRuntime, NfqueueRuntimeEvent, wait_nfqueue_event};
 mod lifecycle;
-mod merlin_netfilter;
+pub(crate) mod merlin_netfilter;
 use merlin_netfilter::MERLIN_NETFILTER;
 pub mod packet_sniffer;
 mod preconnect;

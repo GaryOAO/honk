@@ -92,6 +92,15 @@ impl ControlPlaneHandle {
             final_owners,
             ..
         } = plan;
+        if merlin_netfilter::synthetic(original_dst.ip()) {
+            anyhow::ensure!(
+                target_domain.is_some()
+                    && targets
+                        .iter()
+                        .all(|candidate| candidate.node.protocol() != NodeProtocol::Direct),
+                "synthetic UDP destinations require a proxy"
+            );
+        }
         let mut seen = std::collections::HashSet::new();
         let candidates = targets
             .into_iter()

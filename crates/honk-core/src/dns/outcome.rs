@@ -264,6 +264,11 @@ impl DnsOutcome {
         &self.rendered
     }
 
+    #[cfg(feature = "merlin-netfilter")]
+    pub(crate) fn set_client_wire(&mut self, wire: Vec<u8>) {
+        self.rendered = wire;
+    }
+
     pub(crate) fn into_rendered(self) -> Vec<u8> {
         self.rendered
     }

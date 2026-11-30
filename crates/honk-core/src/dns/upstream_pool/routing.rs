@@ -279,6 +279,25 @@ impl UpstreamPool {
         target: SocketAddr,
         original: Option<&ScoreContinuation>,
     ) -> anyhow::Result<DnsDialRoute> {
+        let route = self.select_dial_route(entry, target, original).await?;
+        #[cfg(feature = "merlin-netfilter")]
+        if crate::control::merlin_netfilter::leases::store().is_some()
+            && !route
+                .node
+                .as_ref()
+                .is_some_and(|t| t.node.protocol() != NodeProtocol::Direct)
+        {
+            return Err(policy_block("Merlin protected DNS requires a proxy"));
+        }
+        Ok(route)
+    }
+
+    async fn select_dial_route(
+        &self,
+        entry: &UpstreamEntry,
+        target: SocketAddr,
+        original: Option<&ScoreContinuation>,
+    ) -> anyhow::Result<DnsDialRoute> {
         if let Some(tag) = entry.outbound.as_deref() {
             entry.check_explicit_block()?;
             let selected = self.resolve_outbound_for_target(tag, entry, target, original)?;

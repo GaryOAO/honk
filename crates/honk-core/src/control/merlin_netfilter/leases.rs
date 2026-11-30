@@ -1,0 +1,257 @@
+//! Permanent paired addresses, published only after SQLite commits the encrypted names.
+use aes_gcm::{
+    Aes256Gcm, KeyInit, Nonce,
+    aead::{Aead, Payload},
+};
+use anyhow::{Context, Result, ensure};
+use parking_lot::RwLock;
+use rusqlite::{Connection, OpenFlags, params};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+use tokio::sync::{mpsc, oneshot};
+
+const FIRST: u16 = 8192;
+const LAST: u16 = 65534;
+const V4: u32 = u32::from_be_bytes([198, 19, 0, 0]);
+const V6: u128 = 0xfd53_484f_4e4b_0001_0000_0000_0000_0000;
+static STORE: OnceLock<Leases> = OnceLock::new();
+
+pub(crate) fn store() -> Option<&'static Leases> {
+    STORE.get()
+}
+
+pub(crate) fn slot(ip: IpAddr) -> Option<u16> {
+    let id = match ip {
+        IpAddr::V4(v) if u32::from(v) >> 16 == V4 >> 16 => u32::from(v) as u16,
+        IpAddr::V6(v) if u128::from(v) >> 16 == V6 >> 16 => u128::from(v) as u16,
+        _ => return None,
+    };
+    (FIRST..=LAST).contains(&id).then_some(id)
+}
+
+fn address(id: u16, v6: bool) -> IpAddr {
+    if v6 {
+        Ipv6Addr::from(V6 | u128::from(id)).into()
+    } else {
+        Ipv4Addr::from(V4 | u32::from(id)).into()
+    }
+}
+
+#[derive(Default)]
+struct Names {
+    by_id: Vec<Arc<str>>,
+    by_name: HashMap<Arc<str>, u16>,
+}
+
+impl Names {
+    fn insert(&mut self, id: u16, name: Arc<str>) -> Result<()> {
+        ensure!(
+            usize::from(id) == usize::from(FIRST) + self.by_id.len() && id <= LAST,
+            "invalid lease sequence"
+        );
+        ensure!(!self.by_name.contains_key(&name), "duplicate lease name");
+        self.by_name.insert(name.clone(), id);
+        self.by_id.push(name);
+        Ok(())
+    }
+}
+
+struct Request {
+    name: Arc<str>,
+    reply: oneshot::Sender<u16>,
+}
+pub(crate) struct Leases {
+    names: Arc<RwLock<Names>>,
+    requests: mpsc::Sender<Request>,
+    trusted: HashSet<String>,
+}
+
+impl Leases {
+    pub(crate) fn trusts(&self, name: &str) -> bool {
+        self.trusted.contains(name)
+    }
+    pub(crate) fn lookup(&self, id: u16) -> Option<String> {
+        self.names
+            .read()
+            .by_id
+            .get(usize::from(id.checked_sub(FIRST)?))
+            .map(ToString::to_string)
+    }
+    pub(crate) async fn assign(&self, name: String, v6: bool) -> Result<IpAddr> {
+        if let Some(id) = self.names.read().by_name.get(name.as_str()).copied() {
+            return Ok(address(id, v6));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.requests
+            .try_send(Request {
+                name: name.into(),
+                reply,
+            })
+            .map_err(|_| anyhow::anyhow!("lease writer busy or unavailable"))?;
+        Ok(address(
+            rx.await.context("lease could not be committed")?,
+            v6,
+        ))
+    }
+}
+
+fn private(path: &Path, dir: bool) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        (if dir { meta.is_dir() } else { meta.is_file() })
+            && meta.permissions().mode() & 0o077 == 0,
+        "unsafe lease path"
+    );
+    Ok(())
+}
+
+pub(crate) fn initialize() -> Result<()> {
+    let Some(path) = std::env::var_os("HONK_MERLIN_LEASE_DIR") else {
+        return Ok(());
+    };
+    let dir = Path::new(&path);
+    private(dir, true)?;
+    for name in ["key", "names.db", "trusted"] {
+        private(&dir.join(name), false)?;
+    }
+    let key = std::fs::read(dir.join("key"))?;
+    let cipher =
+        Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid lease key"))?;
+    let mut db = Connection::open_with_flags(
+        dir.join("names.db"),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-192;")?;
+    let check: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    ensure!(check == "ok", "invalid lease database");
+    let fingerprint: Vec<u8> =
+        db.query_row("SELECT key_sha256 FROM identity WHERE version=1", [], |r| {
+            r.get(0)
+        })?;
+    ensure!(
+        Sha256::digest(&key)[..] == fingerprint[..],
+        "lease key mismatch"
+    );
+    let mut names = Names::default();
+    {
+        let mut stmt = db.prepare("SELECT slot,sealed FROM leases ORDER BY slot")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: u16 = row.get(0)?;
+            let sealed: Vec<u8> = row.get(1)?;
+            ensure!(
+                (29..=281).contains(&sealed.len()),
+                "invalid sealed name length"
+            );
+            let nonce: [u8; 12] = sealed[..12].try_into()?;
+            let plain = cipher
+                .decrypt(
+                    &Nonce::from(nonce),
+                    Payload {
+                        msg: &sealed[12..],
+                        aad: &id.to_be_bytes(),
+                    },
+                )
+                .map_err(|_| anyhow::anyhow!("lease authentication failed"))?;
+            names.insert(id, std::str::from_utf8(&plain)?.into())?;
+        }
+    }
+    let trusted = std::fs::read_to_string(dir.join("trusted"))?
+        .lines()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let names = Arc::new(RwLock::new(names));
+    let writer_names = names.clone();
+    let (tx, mut rx) = mpsc::channel::<Request>(128);
+    std::thread::Builder::new()
+        .name("merlin-leases".into())
+        .spawn(move || {
+            while let Some(first) = rx.blocking_recv() {
+                let mut batch = vec![first];
+                while batch.len() < 64 {
+                    let Ok(next) = rx.try_recv() else { break };
+                    batch.push(next);
+                }
+                if let Err(e) = commit(&mut db, &cipher, &writer_names, batch) {
+                    tracing::error!(error=%e, "lease store unavailable; refusing new mappings");
+                    break;
+                }
+            }
+        })?;
+    STORE
+        .set(Leases {
+            names,
+            requests: tx,
+            trusted,
+        })
+        .map_err(|_| anyhow::anyhow!("lease store initialized twice"))
+}
+
+fn commit(
+    db: &mut Connection,
+    cipher: &Aes256Gcm,
+    names: &RwLock<Names>,
+    batch: Vec<Request>,
+) -> Result<()> {
+    let mut inserted: Vec<(u16, Arc<str>)> = Vec::new();
+    let mut responses = Vec::with_capacity(batch.len());
+    let txn = db.transaction()?;
+    {
+        let current = names.read();
+        for request in batch {
+            let previous = current.by_name.get(&request.name).copied().or_else(|| {
+                inserted
+                    .iter()
+                    .find(|(_, n)| *n == request.name)
+                    .map(|(id, _)| *id)
+            });
+            let id = if let Some(id) = previous {
+                id
+            } else {
+                let next = usize::from(FIRST) + current.by_id.len() + inserted.len();
+                if next > usize::from(LAST) {
+                    continue;
+                }
+                let id = next as u16;
+                let nonce: [u8; 12] = rand::random();
+                let encrypted = cipher
+                    .encrypt(
+                        &Nonce::from(nonce),
+                        Payload {
+                            msg: request.name.as_bytes(),
+                            aad: &id.to_be_bytes(),
+                        },
+                    )
+                    .map_err(|_| anyhow::anyhow!("lease encryption failed"))?;
+                let mut sealed = Vec::from(nonce);
+                sealed.extend(encrypted);
+                txn.execute(
+                    "INSERT INTO leases(slot,sealed) VALUES(?1,?2)",
+                    params![id, sealed],
+                )?;
+                inserted.push((id, request.name));
+                id
+            };
+            responses.push((request.reply, id));
+        }
+    }
+    txn.commit()?;
+    let mut current = names.write();
+    for (id, name) in inserted {
+        current.insert(id, name)?;
+    }
+    drop(current);
+    for (reply, id) in responses {
+        let _ = reply.send(id);
+    }
+    Ok(())
+}

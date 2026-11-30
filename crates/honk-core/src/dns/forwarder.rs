@@ -538,7 +538,7 @@ mod response {
         make_address_response(raw_query, query, &[], 0)
     }
 
-    pub(super) fn make_address_response(
+    pub(crate) fn make_address_response(
         raw_query: &[u8],
         query: &QueryContext,
         addresses: &[IpAddr],
@@ -742,6 +742,8 @@ mod ttl;
 #[cfg(test)]
 use message::new_asis_socket_with_mark;
 pub use message::{build_dns_query, extract_answer_ips, parse_dns_question};
+#[cfg(feature = "merlin-netfilter")]
+pub(crate) use response::make_address_response;
 pub(crate) use response::{is_filtered_qtype, make_empty_response};
 pub(crate) use ttl::{
     extract_min_ttl, extract_min_ttl_including_zero, extract_soa_negative_ttl, rewrite_answer_ttls,

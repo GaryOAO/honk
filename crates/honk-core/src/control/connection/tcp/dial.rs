@@ -61,6 +61,15 @@ impl ControlPlaneHandle {
         let ctx = self.clone();
         let outbound = outbound_name.to_string();
 
+        if merlin_netfilter::synthetic(target.ip()) {
+            anyhow::ensure!(
+                target_domain.is_some()
+                    && candidates
+                        .iter()
+                        .all(|candidate| candidate.node.protocol() != NodeProtocol::Direct),
+                "synthetic TCP destinations require a proxy"
+            );
+        }
         let mut set = futures::stream::FuturesUnordered::new();
         let started_reporters = Arc::new(parking_lot::Mutex::new(Vec::new()));
         for (idx, candidate) in candidates.iter().enumerate() {
