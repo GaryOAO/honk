@@ -46,7 +46,8 @@ async def test(binary):
                 assert not observed
                 run("iptables", "-t", "nat", "-A", "OUTPUT", "-p", "tcp", "-d", "1.1.1.1/32",
                     "--dport", "443", "-j", "REDIRECT", "--to-ports", str(port))
-                reader, writer = await asyncio.open_connection("1.1.1.1", 443, family=socket.AF_INET)
+                reader, writer = await asyncio.open_connection("1.1.1.1", 443, family=socket.AF_INET,
+                                                               local_addr=("127.0.0.1", 0))
                 writer.write(b"honk")
                 await writer.drain()
                 assert await reader.readexactly(4) == b"honk"
