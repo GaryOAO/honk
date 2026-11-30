@@ -557,7 +557,9 @@ impl ControlPlane {
         {
             queue.pending.open_admission();
         }
-        self.ebpf.write().await.set_datapath_ready(true)?;
+        if epoch.listeners.tcp4.is_some() {
+            self.ebpf.write().await.set_datapath_ready(true)?;
+        }
         self.drain_tracker.stop_rejecting();
         Ok(())
     }
