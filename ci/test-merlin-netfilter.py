@@ -72,6 +72,12 @@ for mode in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
             if allowed: raise
             continue
         assert (echo==nonce) if allowed else (echo==b''), (addr,mode,allowed,len(echo))
+        if allowed and mode==socket.SOCK_DGRAM:
+            for _ in range(4):
+                nonce=secrets.token_bytes(42)
+                s.sendall(nonce)
+                assert s.recv(4096)==nonce
+
 """
 
 with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
