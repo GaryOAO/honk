@@ -111,7 +111,7 @@ pub(crate) async fn rewrite(
         .qname()
         .and_then(|n| host(n.as_wire()))
         .ok_or_else(|| anyhow::anyhow!("invalid public DNS name"))?;
-    if leases.direct_group.is_none() && leases.trusts(&name) {
+    if leases.trusts(&name) {
         return Ok(None);
     }
     let kind = query.qtype().context("missing query type")?.get();

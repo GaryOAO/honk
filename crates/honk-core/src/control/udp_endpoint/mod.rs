@@ -161,6 +161,8 @@ pub struct UdpEndpoint {
     /// The relay target address (upstream proxy).
     pub relay_addr: SocketAddr,
     target_is_domain: bool,
+    #[cfg(feature = "merlin-netfilter")]
+    pub(in crate::control) leased_peer: Option<SocketAddr>,
     /// Retirement index for the bound node or a composed route's framing exit.
     node_id: uuid::Uuid,
     /// When this endpoint expires (monotonic nanos).
@@ -273,6 +275,8 @@ impl UdpEndpoint {
             transport,
             relay_addr,
             target_is_domain,
+            #[cfg(feature = "merlin-netfilter")]
+            leased_peer: None,
             node_id,
             expires_at: AtomicI64::new(now + nanos_from_dur(DEFAULT_NAT_TIMEOUT)),
             has_reply: AtomicBool::new(false),
@@ -669,6 +673,15 @@ impl UdpEndpoint {
     ///
     /// Stores the peer address in a ring buffer. Transports without an
     /// explicit full-cone capability accept replies only from these peers.
+    fn accepts_leased_peer(&self, peer: SocketAddr) -> bool {
+        #[cfg(feature = "merlin-netfilter")]
+        if let Some(expected) = self.leased_peer {
+            return source::normalize_socket_addr(expected) == source::normalize_socket_addr(peer);
+        }
+        let _ = peer;
+        true
+    }
+
     pub fn record_pending_reply_peer(&self, peer: SocketAddr) {
         let mut ring = self.pending_reply_peers.lock();
         let next = self.pending_reply_next.fetch_add(1, Ordering::Relaxed) as usize % 8;

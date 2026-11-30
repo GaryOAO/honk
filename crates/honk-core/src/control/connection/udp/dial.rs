@@ -93,17 +93,30 @@ impl ControlPlaneHandle {
             ..
         } = plan;
         let destination = target.into();
-        if targets
+        let drop_direct = if targets
             .iter()
             .any(|candidate| candidate.node.protocol() == NodeProtocol::Direct)
         {
-            destination.check_direct()?;
-        }
+            if let Err(error) = destination.check_direct() {
+                if targets
+                    .iter()
+                    .all(|candidate| candidate.node.protocol() == NodeProtocol::Direct)
+                {
+                    return Err(error);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let original_dst = destination.peer;
         let mut seen = std::collections::HashSet::new();
         let candidates = targets
             .into_iter()
             .enumerate()
+            .filter(|(_, target)| !drop_direct || target.node.protocol() != NodeProtocol::Direct)
             .filter(|(_, target)| {
                 plan_mode != SelectionPlanMode::ColdUrlTest || seen.insert(target.key())
             })

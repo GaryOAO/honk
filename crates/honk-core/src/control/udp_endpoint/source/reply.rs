@@ -51,6 +51,7 @@ impl UdpEndpointPool {
             EndpointEntry::Ready(ready)
                 if ready.alive.load(Ordering::Acquire)
                     && !ready.endpoint.dead.load(Ordering::Acquire)
+                    && ready.endpoint.accepts_leased_peer(peer)
                     && ready.endpoint.begin_source_reply(owner.id) =>
             {
                 SourceReplyTarget::Flow {

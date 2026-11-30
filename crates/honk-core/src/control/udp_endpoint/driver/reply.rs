@@ -49,9 +49,10 @@ pub(super) async fn receive_loop(
                 return Err(io::Error::new(io::ErrorKind::TimedOut, ReplyIdleTimeout));
             }
         };
-        if source != endpoint.relay_addr
-            && !transport.allows_full_cone_replies()
-            && !endpoint.validate_reply_peer(source)
+        if !endpoint.accepts_leased_peer(source)
+            || source != endpoint.relay_addr
+                && !transport.allows_full_cone_replies()
+                && !endpoint.validate_reply_peer(source)
         {
             endpoint.native.dropped("unexpected_reply_peer", None);
             debug!(

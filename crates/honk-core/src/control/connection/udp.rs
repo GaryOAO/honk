@@ -846,6 +846,10 @@ impl ControlPlaneHandle {
                 score_reporter,
             ),
         };
+        #[cfg(feature = "merlin-netfilter")]
+        if leased {
+            endpoint.leased_peer = Some(forward.peer);
+        }
         endpoint.set_traffic_evidence(evidence.clone());
         endpoint.native.set_flow(
             observation.take_flow(),

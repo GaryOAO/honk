@@ -38,7 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     key = secrets.token_bytes(32)
     (root / "key").write_bytes(key)
-    (root / "trusted").write_text("trusted.example\n")
+    (root / "trusted").write_text("trusted.example\nlocal.trusted.example\n")
     (root / "direct-group").write_text("LocalDirect")
     legacy = root / "legacy"
     legacy.write_bytes(b"+" * 33)
@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hosts = root / "hosts.txt"
     hosts.write_text("full:protected.example 93.184.216.34 2606:4700::1\n"
                      "full:second.example 1.0.0.1\nfull:third.example 1.1.1.1\n"
-                     "full:trusted.example 93.184.216.36\nfull:sink.example 0.0.0.0\nfull:domestic.example 93.184.216.35\n"
+                     "full:local.trusted.example 192.168.12.3\nfull:trusted.example 93.184.216.36\nfull:sink.example 0.0.0.0\nfull:domestic.example 93.184.216.35\n"
                      "full:private.example 192.168.10.2\n")
     cfg = root / "config.dae"
     cfg.write_text(f"""
@@ -106,6 +106,7 @@ dns {{
     proc=start()
     try:
         denied_start()
+        assert query("local.trusted.example")=="192.168.12.3"
         ip4=query("protected.example")
         ip6=query("protected.example",28)
         assert ip4==str(ipaddress.IPv4Address(int(ipaddress.IPv4Address("198.19.0.0"))+first))

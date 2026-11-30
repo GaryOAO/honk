@@ -62,12 +62,24 @@ impl ControlPlaneHandle {
         let outbound = outbound_name.to_string();
 
         let target = target.into();
-        if candidates
+        let allowed;
+        let candidates = if candidates
             .iter()
             .any(|candidate| candidate.node.protocol() == NodeProtocol::Direct)
+            && let Err(error) = target.check_direct()
         {
-            target.check_direct()?;
-        }
+            allowed = candidates
+                .iter()
+                .copied()
+                .filter(|candidate| candidate.node.protocol() != NodeProtocol::Direct)
+                .collect::<Vec<_>>();
+            if allowed.is_empty() {
+                return Err(error);
+            }
+            allowed.as_slice()
+        } else {
+            candidates
+        };
         let target = target.peer;
         let mut set = futures::stream::FuturesUnordered::new();
         let started_reporters = Arc::new(parking_lot::Mutex::new(Vec::new()));
