@@ -357,13 +357,31 @@ impl ControlPlane {
         subscription_authorizations: &mut crate::subscription::SubscriptionAuthorizations,
     ) -> bool {
         #[cfg(feature = "merlin-netfilter")]
-        let _firmware_gate = match super::merlin_netfilter::gate::fence(&command).await {
-            Ok(guard) => guard,
-            Err(error) => {
-                tracing::error!(%error, "policy change rejected before firmware forwarding was fenced");
-                return true;
+        let _firmware_gate = match &command {
+            ControlCommand::SetSelector { .. } => {
+                super::merlin_netfilter::gate::fence("selection").await
             }
+            #[cfg(feature = "clash-api")]
+            ControlCommand::SetRuntimeMode { .. } => {
+                super::merlin_netfilter::gate::fence("mode").await
+            }
+            _ => Ok(None),
         };
+        #[cfg(feature = "merlin-netfilter")]
+        if let Err(error) = &_firmware_gate {
+            tracing::error!(%error, "firmware policy fence unavailable");
+            match command {
+                ControlCommand::SetSelector { reply, .. } => {
+                    let _ = reply.send(Err(super::client::ControlError::Unavailable));
+                }
+                #[cfg(feature = "clash-api")]
+                ControlCommand::SetRuntimeMode { reply, .. } => {
+                    let _ = reply.send(Err(super::client::ControlError::Unavailable));
+                }
+                _ => unreachable!(),
+            }
+            return true;
+        }
         match command {
             #[cfg(all(feature = "native-api", feature = "clash-api"))]
             ControlCommand::SetRuntimeMode { request, reply } => {

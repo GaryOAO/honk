@@ -196,6 +196,14 @@ impl ControlPlane {
         authorizations: Option<&mut crate::subscription::SubscriptionAuthorizations>,
         #[cfg(feature = "native-api")] sources: Option<&crate::configuration::SourceUpdate>,
     ) -> Result<ReloadOutcome, honk_config::error::DetailedConfigError> {
+        #[cfg(feature = "merlin-netfilter")]
+        let _firmware_gate = match crate::control::merlin_netfilter::gate::fence("config").await {
+            Ok(guard) => guard,
+            Err(error) => {
+                tracing::error!(%error, "configuration rejected before firmware forwarding was fenced");
+                return Ok(ReloadOutcome::Rejected);
+            }
+        };
         #[cfg(feature = "native-api")]
         let native = self.native.clone();
         #[cfg(feature = "native-api")]

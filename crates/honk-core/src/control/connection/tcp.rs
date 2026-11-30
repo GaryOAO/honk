@@ -276,6 +276,11 @@ impl ControlPlaneHandle {
                 )
                 .await?;
                 let leased = mapped.is_some();
+                let dial_mode = if !leased && merlin_netfilter::lease_routing_enabled() {
+                    DialMode::Ip
+                } else {
+                    dial_mode
+                };
                 let mut skip_sniff = mapped.is_some() || matches!(dial_mode, DialMode::Ip);
                 if let Some(ref ho) = handoff {
                     let final_handoff = matches!(

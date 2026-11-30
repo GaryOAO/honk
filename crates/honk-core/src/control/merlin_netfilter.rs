@@ -46,6 +46,17 @@ pub(in crate::control) fn mapped_name(ip: IpAddr) -> anyhow::Result<Option<Strin
     Ok(None)
 }
 
+pub(in crate::control) fn lease_routing_enabled() -> bool {
+    #[cfg(feature = "merlin-netfilter")]
+    {
+        MERLIN_NETFILTER && leases::store().is_some()
+    }
+    #[cfg(not(feature = "merlin-netfilter"))]
+    {
+        false
+    }
+}
+
 pub(in crate::control) fn synthetic(ip: IpAddr) -> bool {
     #[cfg(feature = "merlin-netfilter")]
     if MERLIN_NETFILTER {
