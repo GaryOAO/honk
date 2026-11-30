@@ -30,6 +30,8 @@ pub(super) fn internet_destination(addr: SocketAddr) -> bool {
 #[cfg(feature = "merlin-netfilter")]
 pub(crate) mod dns;
 #[cfg(feature = "merlin-netfilter")]
+pub(in crate::control) mod gate;
+#[cfg(feature = "merlin-netfilter")]
 pub(crate) mod leases;
 
 pub(in crate::control) fn mapped_name(ip: IpAddr) -> anyhow::Result<Option<String>> {
