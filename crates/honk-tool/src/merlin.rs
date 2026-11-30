@@ -1,7 +1,7 @@
 //! Local userspace ingress for a Merlin router. No routes, sysctls or netfilter rules are changed.
 use anyhow::{Context, Result, bail, ensure};
-use honk_config::{node::Node, subscription::Subscription};
-use honk_outbound::ProxyRegistry;
+use honk_config::subscription::Subscription;
+use honk_outbound::{ProxyRegistry, runtime::OutboundRuntimeRegistry};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -46,7 +46,8 @@ pub struct Args {
 struct Engine {
     registry: ProxyRegistry,
     udp_flows: Arc<Semaphore>,
-    node: Node,
+    generation: Arc<OutboundRuntimeRegistry>,
+    node_id: uuid::Uuid,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -138,9 +139,13 @@ async fn serve(mut client: TcpStream, engine: Arc<Engine>) -> Result<()> {
         1 => {
             let out = timeout(
                 DIAL,
-                engine
-                    .registry
-                    .dial(&engine.node, target.addr, target.name.as_deref(), DIAL),
+                engine.registry.dial_runtime(
+                    engine.generation.clone(),
+                    engine.node_id,
+                    target.addr,
+                    target.name.as_deref(),
+                    DIAL,
+                ),
             )
             .await;
             let Ok(Ok(mut out)) = out else {
@@ -179,7 +184,13 @@ async fn relay_redirect(
         dest == expected && dest != client.local_addr()?,
         "unexpected original destination"
     );
-    let mut out = timeout(DIAL, engine.registry.dial(&engine.node, dest, None, DIAL)).await??;
+    let mut out = timeout(
+        DIAL,
+        engine
+            .registry
+            .dial_runtime(engine.generation.clone(), engine.node_id, dest, None, DIAL),
+    )
+    .await??;
     tokio::io::copy_bidirectional(&mut client, &mut out.stream).await?;
     Ok(())
 }
@@ -193,13 +204,15 @@ pub async fn run(args: Args) -> Result<()> {
         .into_iter()
         .nth(args.node_index)
         .context("node index outside subscription")?;
+    let protocol = node.protocol();
     let engine = Arc::new(Engine {
         registry: ProxyRegistry::default_resolver()?,
         udp_flows: Arc::new(Semaphore::new(48)),
-        node,
+        generation: Arc::new(OutboundRuntimeRegistry::build(std::slice::from_ref(&node))?),
+        node_id: node.id,
     });
     ensure!(
-        engine.registry.find(engine.node.protocol()).is_some(),
+        engine.registry.find(protocol).is_some(),
         "node protocol unavailable in build"
     );
     let bind = args.redirect_bind.unwrap_or(Ipv4Addr::LOCALHOST);
@@ -228,7 +241,7 @@ pub async fn run(args: Args) -> Result<()> {
         },
         listener.local_addr()?,
         args.node_index,
-        engine.node.protocol().as_str()
+        protocol.as_str()
     );
     let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
     loop {

@@ -68,9 +68,13 @@ async fn flow(
 ) -> Result<()> {
     let upstream = timeout(
         DIAL,
-        engine
-            .registry
-            .dial_udp_transport(&engine.node, target.addr, target.name.as_deref(), DIAL),
+        engine.registry.dial_udp_transport_runtime(
+            engine.generation.clone(),
+            engine.node_id,
+            target.addr,
+            target.name.as_deref(),
+            DIAL,
+        ),
     )
     .await??;
     let activity = Activity::new();
