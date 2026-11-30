@@ -1,0 +1,35 @@
+name: RT-AX86U native DNS and doona
+on:
+  workflow_dispatch:
+  push:
+    branches: [merlin-ax86u, 'merlin-test/**']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Build HONK native API and userspace DNS
+        env:
+          HONK_MERLIN_AX86U: '1'
+        run: bash ci/build-musl.sh honk-core --locked --no-default-features --features merlin-dns,rprx
+      - name: Fetch, verify and package the matching standard dashboard
+        run: |
+          source .github/ci/pins.env
+          mkdir artifact
+          curl -fsSL --retry 3 -o artifact/doona.tar.gz "https://github.com/Zakkaus/doona/releases/download/v$DOONA_VERSION/doona-$DOONA_VERSION.tar.gz"
+          echo "$DOONA_SHA256  artifact/doona.tar.gz" | sha256sum -c -
+          cd artifact
+          git rev-parse HEAD > REVISION
+          gzip -nc -9 ../target/aarch64-unknown-linux-musl/release/honk-core > honk-core.gz
+          sha256sum honk-core.gz doona.tar.gz > SHA256SUMS
+      - name: Run the real native HTTP server in an isolated network namespace
+        run: sudo unshare --net python3 ci/test-merlin-doona.py target/aarch64-unknown-linux-musl/release/honk-core artifact/doona.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: merlin-native-doona
+          path: artifact/

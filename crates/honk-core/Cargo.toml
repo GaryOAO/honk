@@ -114,6 +114,8 @@ zip = { workspace = true, optional = true }
 libsystemd.workspace = true
 
 [features]
+# Standalone DNS and native management on Merlin kernels without eBPF.
+merlin-dns = ["native-api"]
 default = ["clash-api", "jemalloc", "rprx"]
 # Enable real eBPF support (requires Linux kernel 6.12+)
 ebpf = ["aya", "aya-obj", "aya-log", "dep:honk-nfqueue"]

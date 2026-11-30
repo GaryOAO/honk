@@ -185,7 +185,7 @@ fi
 
 target_features=+crt-static
 if [[ "${HONK_MERLIN_AX86U:-0}" == 1 ]]; then
-  [[ "$target" == aarch64-unknown-linux-musl && "$pkg" == honk-tool ]] || exit 2
+  [[ "$target" == aarch64-unknown-linux-musl ]] || exit 2
   target_features+=,+aes,+sha2,+crc
 fi
 

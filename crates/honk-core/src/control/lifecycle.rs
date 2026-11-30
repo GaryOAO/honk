@@ -17,7 +17,7 @@ mod teardown;
 pub(super) const STAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct BoundListeners {
-    tcp4: tokio::io::unix::AsyncFd<std::net::TcpListener>,
+    tcp4: Option<tokio::io::unix::AsyncFd<std::net::TcpListener>>,
     tcp6: Option<tokio::io::unix::AsyncFd<std::net::TcpListener>>,
     udp4: Vec<Arc<UdpSocket>>,
     udp6: Vec<Arc<UdpSocket>>,
@@ -142,6 +142,16 @@ impl ControlPlane {
             .map(dns_listener::BoundDnsListener::bind)
             .transpose()
             .map_err(|error| anyhow::anyhow!("bind dns.bind listener: {error}"))?;
+        if cfg!(all(feature = "merlin-dns", not(feature = "ebpf"))) {
+            return Ok(BoundListeners {
+                tcp4: None,
+                tcp6: None,
+                udp4: Vec::new(),
+                udp6: Vec::new(),
+                dns: bound_dns_listener,
+                nfqueue_enabled: false,
+            });
+        }
         let tcp4_addr = SocketAddr::new("0.0.0.0".parse()?, tproxy_port);
         let tcp6_addr = SocketAddr::new("::".parse()?, tproxy_port);
         let udp4_addr = tcp4_addr;
@@ -220,7 +230,7 @@ impl ControlPlane {
             };
 
         Ok(BoundListeners {
-            tcp4: tcp4_listener,
+            tcp4: Some(tcp4_listener),
             tcp6: tcp6_listener,
             udp4: udp4_sockets,
             udp6: udp6_sockets,
@@ -346,22 +356,24 @@ impl ControlPlane {
 
     async fn prepare_epoch(&mut self, listeners: BoundListeners) -> anyhow::Result<RuntimeEpoch> {
         use std::os::fd::AsRawFd;
-        let tcp4 = listeners.tcp4.as_raw_fd();
-        let tcp6 = listeners.tcp6.as_ref().map(AsRawFd::as_raw_fd);
-        let udp4: Vec<_> = listeners
-            .udp4
-            .iter()
-            .map(|socket| socket.as_raw_fd())
-            .collect();
-        let udp6: Vec<_> = listeners
-            .udp6
-            .iter()
-            .map(|socket| socket.as_raw_fd())
-            .collect();
-        self.ebpf
-            .write()
-            .await
-            .publish_listener_sockets(tcp4, tcp6, &udp4, &udp6)?;
+        if let Some(tcp4) = listeners.tcp4.as_ref() {
+            let tcp4 = tcp4.as_raw_fd();
+            let tcp6 = listeners.tcp6.as_ref().map(AsRawFd::as_raw_fd);
+            let udp4: Vec<_> = listeners
+                .udp4
+                .iter()
+                .map(|socket| socket.as_raw_fd())
+                .collect();
+            let udp6: Vec<_> = listeners
+                .udp6
+                .iter()
+                .map(|socket| socket.as_raw_fd())
+                .collect();
+            self.ebpf
+                .write()
+                .await
+                .publish_listener_sockets(tcp4, tcp6, &udp4, &udp6)?;
+        }
         let (critical_tx, critical_errors) = mpsc::unbounded_channel();
         let (removal_tx, removal_errors) = mpsc::unbounded_channel();
         let (stop, _) = watch::channel(false);
@@ -768,7 +780,12 @@ impl RuntimeEpoch {
             } => event,
             command = commands.recv() => EpochEvent::Command(command),
             result = self.tcp.join_next(), if !self.tcp.is_empty() => reap_tcp(result),
-            result = accept_tcp_with_admission(&self.listeners.tcp4, self.listeners.tcp6.as_ref(), plane.concurrency_limit.clone(), plane.stats.clone()), if !plane.drain_tracker.should_reject() => EpochEvent::Accepted(result),
+            result = async {
+                match self.listeners.tcp4.as_ref() {
+                    Some(tcp4) => accept_tcp_with_admission(tcp4, self.listeners.tcp6.as_ref(), plane.concurrency_limit.clone(), plane.stats.clone()).await,
+                    None => std::future::pending().await,
+                }
+            }, if !plane.drain_tracker.should_reject() => EpochEvent::Accepted(result),
         }
     }
 }
