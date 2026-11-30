@@ -36,7 +36,7 @@ fn field(packet: &[u8], offset: usize) -> Result<u16> {
     Ok(u16::from_be_bytes(v.try_into()?))
 }
 
-fn addresses(packet: &[u8], name: &str, kind: u16) -> Result<Vec<IpAddr>> {
+pub(super) fn addresses(packet: &[u8], name: &str, kind: u16) -> Result<Vec<IpAddr>> {
     let count = field(packet, 6)?;
     ensure!(
         field(packet, 4)? == 1 && count <= 1024,
@@ -111,7 +111,7 @@ pub(crate) async fn rewrite(
         .qname()
         .and_then(|n| host(n.as_wire()))
         .ok_or_else(|| anyhow::anyhow!("invalid public DNS name"))?;
-    if leases.trusts(&name) {
+    if leases.direct_group.is_none() && leases.trusts(&name) {
         return Ok(None);
     }
     let kind = query.qtype().context("missing query type")?.get();
@@ -156,6 +156,9 @@ pub(crate) async fn rewrite(
         return Ok(Some(empty));
     }
     if let Some(direct) = &leases.direct_group
+        && router
+            .domain_bitmap(&name)
+            .is_none_or(|facts| facts.bitmap.iter().all(|word| *word == 0))
         && ips.iter().all(|ip| {
             let input = crate::routing::ConnectionInfo {
                 domain: Some(name.clone()),
@@ -174,7 +177,14 @@ pub(crate) async fn rewrite(
             action.outbound == *direct || action.outbound == "direct"
         })
     {
-        return Ok(None);
+        let mut wire = make_address_response(
+            raw,
+            &query,
+            &ips,
+            crate::dns::forwarder::extract_min_ttl_including_zero(reply),
+        );
+        wire[3] &= !0x20;
+        return Ok(Some(wire));
     }
     let ip = leases.assign(name, kind == 28).await?;
     let mut wire = make_address_response(raw, &query, &[ip], 60);

@@ -74,7 +74,7 @@ impl ControlPlaneHandle {
         plan: ResolvedScorePlan,
         mark: Option<honk_outbound::proxy::DirectMark>,
         client_addr: SocketAddr,
-        original_dst: SocketAddr,
+        target: impl Into<merlin_netfilter::ForwardTarget>,
         target_domain: Option<Arc<str>>,
         connect_timeout: Duration,
         transport_deadline: tokio::time::Instant,
@@ -92,15 +92,14 @@ impl ControlPlaneHandle {
             final_owners,
             ..
         } = plan;
-        if merlin_netfilter::synthetic(original_dst.ip()) {
-            anyhow::ensure!(
-                target_domain.is_some()
-                    && targets
-                        .iter()
-                        .all(|candidate| candidate.node.protocol() != NodeProtocol::Direct),
-                "synthetic UDP destinations require a proxy"
-            );
+        let destination = target.into();
+        if targets
+            .iter()
+            .any(|candidate| candidate.node.protocol() == NodeProtocol::Direct)
+        {
+            destination.check_direct()?;
         }
+        let original_dst = destination.peer;
         let mut seen = std::collections::HashSet::new();
         let candidates = targets
             .into_iter()
@@ -284,7 +283,8 @@ impl ControlPlaneHandle {
                                     runtime,
                                     client_addr,
                                     path,
-                                    target_is_domain.then_some(original_dst),
+                                    (target_is_domain || destination.client != destination.peer)
+                                        .then_some(destination.client),
                                     original_dst,
                                     target_domain.as_deref(),
                                     connect_timeout,

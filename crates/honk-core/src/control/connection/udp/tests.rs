@@ -357,7 +357,7 @@ async fn prepare_plan(
             plan,
             None,
             "127.0.0.1:40000".parse().unwrap(),
-            destination.parse().unwrap(),
+            destination.parse::<SocketAddr>().unwrap(),
             None,
             Duration::from_millis(500),
             tokio::time::Instant::now() + Duration::from_secs(5),

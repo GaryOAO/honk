@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hosts = root / "hosts.txt"
     hosts.write_text("full:protected.example 93.184.216.34 2606:4700::1\n"
                      "full:second.example 1.0.0.1\nfull:third.example 1.1.1.1\n"
-                     "full:trusted.example 93.184.216.34\nfull:sink.example 0.0.0.0\nfull:domestic.example 93.184.216.35\n"
+                     "full:trusted.example 93.184.216.36\nfull:sink.example 0.0.0.0\nfull:domestic.example 93.184.216.35\n"
                      "full:private.example 192.168.10.2\n")
     cfg = root / "config.dae"
     cfg.write_text(f"""
@@ -65,6 +65,7 @@ group {{
     }}
 }}
 routing {{
+    dip(93.184.216.36/32) -> LocalDirect
     domain(keyword: 'domestic') -> LocalDirect
     fallback: block
 }}
@@ -89,7 +90,7 @@ dns {{
         for _ in range(80):
             assert proc.poll() is None, "HONK exited before DNS was ready"
             try:
-                if query("trusted.example")=="93.184.216.34":
+                if query("trusted.example")=="93.184.216.36":
                     return proc
             except OSError:
                 pass
@@ -109,7 +110,7 @@ dns {{
         ip6=query("protected.example",28)
         assert ip4==str(ipaddress.IPv4Address(int(ipaddress.IPv4Address("198.19.0.0"))+first))
         assert ip6==str(ipaddress.IPv6Address(int(ipaddress.IPv6Address("fd53:484f:4e4b:1::"))+first))
-        assert query("domestic.example")=="93.184.216.35"
+        assert ipaddress.ip_address(query("domestic.example")) in ipaddress.ip_network("198.19.0.0/16")
         assert query("second.example")!=ip4
         assert query("sink.example")==0 and query("private.example")==0
         with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as upstream:

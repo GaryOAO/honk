@@ -33,7 +33,7 @@ impl ControlPlaneHandle {
     pub(super) async fn race_candidates(
         &self,
         candidates: &[&OwnedTarget],
-        target: SocketAddr,
+        target: impl Into<merlin_netfilter::ForwardTarget>,
         target_domain: Option<String>,
         outbound_name: &str,
         outbound_kind: crate::stats::OutboundKind,
@@ -61,15 +61,14 @@ impl ControlPlaneHandle {
         let ctx = self.clone();
         let outbound = outbound_name.to_string();
 
-        if merlin_netfilter::synthetic(target.ip()) {
-            anyhow::ensure!(
-                target_domain.is_some()
-                    && candidates
-                        .iter()
-                        .all(|candidate| candidate.node.protocol() != NodeProtocol::Direct),
-                "synthetic TCP destinations require a proxy"
-            );
+        let target = target.into();
+        if candidates
+            .iter()
+            .any(|candidate| candidate.node.protocol() == NodeProtocol::Direct)
+        {
+            target.check_direct()?;
         }
+        let target = target.peer;
         let mut set = futures::stream::FuturesUnordered::new();
         let started_reporters = Arc::new(parking_lot::Mutex::new(Vec::new()));
         for (idx, candidate) in candidates.iter().enumerate() {

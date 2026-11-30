@@ -238,6 +238,14 @@ impl ControlPlaneHandle {
             !MERLIN_NETFILTER && raw_dns_route.is_none(),
         );
         let mapped = merlin_netfilter::mapped_name(original_dst.ip())?;
+        let mut forward = merlin_netfilter::ForwardTarget::resolve(
+            original_dst,
+            client_addr,
+            mapped.as_deref(),
+            &self.dns_controller,
+        )
+        .await?;
+        let leased = mapped.is_some();
         let skip_sniff = mapped.is_some()
             || matches!(dial_mode, DialMode::Ip)
             || handoff.as_ref().is_some_and(|ho| {
@@ -323,7 +331,7 @@ impl ControlPlaneHandle {
         } else {
             let conn_info = build_connection_info(
                 quic_domain.clone(),
-                original_dst,
+                forward.peer,
                 client_addr,
                 "udp",
                 handoff.as_ref(),
@@ -348,20 +356,28 @@ impl ControlPlaneHandle {
         } else {
             OutboundConstraint::Any
         };
+        let original_rule = merlin_netfilter::ForwardTarget::direct_rule(
+            &route.outbound,
+            quic_domain.as_deref(),
+            domain_verification,
+        );
         let mode_decision = self
             .apply_mode_override(&mut route, routed_constraint)
             .await;
         let outbound_name = mode_decision.name;
+        forward.authorize(original_rule, &outbound_name);
         let mode_constraint = mode_decision.constraint;
-        let target_domain = if matches!(
-            outbound_name.as_str(),
-            "direct" | "block" | "must_rules" | "control_plane_routing"
-        ) {
+        let target_domain = if leased
+            || original_rule == Some(outbound_name.as_str())
+            || matches!(
+                outbound_name.as_str(),
+                "direct" | "block" | "must_rules" | "control_plane_routing"
+            ) {
             None
         } else {
             quic_domain.as_deref().map(Arc::<str>::from)
         };
-        let target_is_domain = target_domain.is_some();
+        let target_is_domain = leased || target_domain.is_some();
         observation.mode_applied(&outbound_name);
         observation.udp_dial_mode(dial_mode, quic_domain.as_deref(), domain_verification, None);
         let mark = route.mark;
@@ -609,7 +625,7 @@ impl ControlPlaneHandle {
                 plan,
                 mark,
                 client_addr,
-                original_dst,
+                forward,
                 target_domain.clone(),
                 connect_timeout,
                 transport_deadline,
@@ -821,7 +837,7 @@ impl ControlPlaneHandle {
             }
             CommittedEndpointTransport::Source(attachment) => UdpEndpoint::new_source_scored(
                 attachment,
-                original_dst,
+                forward.peer,
                 target_domain.as_deref(),
                 Arc::clone(&reply_socket),
                 outbound_tracker.clone(),

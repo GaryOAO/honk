@@ -61,3 +61,7 @@ Record every command, exit status, timestamp, checksum, routing generation, quer
 - [DNS design](../design/dns.md)
 - [DNS configuration reference](../reference/dns.md)
 - [Experimental configuration reference](../reference/experimental.md)
+
+## Merlin netfilter builds
+
+With a Merlin lease store enabled, a client can receive an encrypted-store-backed synthetic address for names matched by domain rules. The first packet of a new TCP or UDP flow resolves the leased name through the configured DNS service for that same address family. Routing uses the name, the real peer, and the actual client protocol and ports. The selected transport dials that numeric peer. The UDP client receives replies from the synthetic address it contacted. When the upstream, mapping or required address is unavailable, the flow fails. A direct leaf must also be authorized by the original rule and the final selection.

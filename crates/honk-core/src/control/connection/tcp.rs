@@ -268,6 +268,14 @@ impl ControlPlaneHandle {
                 // Skip sniffing when the datapath already made a final decision.
                 // In ip mode we always dial by original_dst.
                 let mapped = merlin_netfilter::mapped_name(original_dst.ip())?;
+                let mut forward = merlin_netfilter::ForwardTarget::resolve(
+                    original_dst,
+                    client_addr,
+                    mapped.as_deref(),
+                    &self.dns_controller,
+                )
+                .await?;
+                let leased = mapped.is_some();
                 let mut skip_sniff = mapped.is_some() || matches!(dial_mode, DialMode::Ip);
                 if let Some(ref ho) = handoff {
                     let final_handoff = matches!(
@@ -329,7 +337,7 @@ impl ControlPlaneHandle {
 
                 let conn_info = build_connection_info(
                     domain.clone(),
-                    original_dst,
+                    forward.peer,
                     client_addr,
                     "tcp",
                     handoff.as_ref(),
@@ -361,10 +369,16 @@ impl ControlPlaneHandle {
                 observation.routed(&mut route);
                 let reroute_by_sniffed_domain = route.reroute_by_sniffed_domain;
                 let matched_rule = route.matched_rule.take();
+                let original_rule = merlin_netfilter::ForwardTarget::direct_rule(
+                    &route.outbound,
+                    domain.as_deref(),
+                    domain_verification,
+                );
                 let mode_decision = self
                     .apply_mode_override(&mut route, OutboundConstraint::Any)
                     .await;
                 let outbound_name = mode_decision.name;
+                forward.authorize(original_rule, &outbound_name);
                 let mode_constraint = mode_decision.constraint;
                 observation.mode_applied(&outbound_name);
 
@@ -487,10 +501,12 @@ impl ControlPlaneHandle {
                 }
                 // Domain targets are meaningful only for non-reserved proxy
                 // outbounds. Direct and block always use the original IP.
-                let target_domain = if matches!(
-                    outbound_name.as_str(),
-                    "direct" | "block" | "must_rules" | "control_plane_routing"
-                ) {
+                let target_domain = if leased
+                    || original_rule == Some(outbound_name.as_str())
+                    || matches!(
+                        outbound_name.as_str(),
+                        "direct" | "block" | "must_rules" | "control_plane_routing"
+                    ) {
                     None
                 } else {
                     domain.clone()
@@ -517,7 +533,7 @@ impl ControlPlaneHandle {
                 let raced = self
                     .race_candidates(
                         &candidate_refs,
-                        original_dst,
+                        forward,
                         target_domain.clone(),
                         &outbound_name,
                         outbound_kind,
@@ -633,7 +649,7 @@ impl ControlPlaneHandle {
                                 retried = match self
                                     .race_candidates(
                                         &nodes,
-                                        original_dst,
+                                        forward,
                                         target_domain.clone(),
                                         &outbound_name,
                                         outbound_kind,
@@ -772,7 +788,7 @@ impl ControlPlaneHandle {
                                 upload: conn_upload.clone(),
                                 download: conn_download.clone(),
                                 start_time: std::time::Instant::now(),
-                                domain: target_domain.clone(),
+                                domain: domain.clone(),
                                 network: "tcp".to_string(),
                                 process: handoff.as_ref().and_then(|ho| ho.process_name()),
                                 process_path: None,
@@ -1048,7 +1064,7 @@ impl ControlPlaneHandle {
                 if relay_succeeded && replenishes_pool(&outbound_name, &target) {
                     self.replenish_tcp_pool(
                         target.node,
-                        (original_dst, target_domain),
+                        (forward.peer, target_domain),
                         &runtime_generation,
                         connect_timeout,
                         score_reporter,

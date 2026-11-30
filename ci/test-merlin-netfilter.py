@@ -1,5 +1,10 @@
 """Run in a disposable netns, with two separate LAN clients and an offline WAN echo server."""
 import contextlib
+import hashlib
+import ipaddress
+import os
+import sqlite3
+import struct
 import http.client
 import json
 from pathlib import Path
@@ -115,6 +120,29 @@ with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
     cleanup.callback(server.wait)
     cleanup.callback(server.terminate)
     assert server.stdout.readline().strip() == "ready"
+    os.umask(0o077)
+    store = Path(tmp, "leases")
+    store.mkdir(mode=0o700)
+    key = secrets.token_bytes(32)
+    (store / "key").write_bytes(key)
+    (store / "trusted").write_text("")
+    (store / "direct-group").write_text("Test")
+    with sqlite3.connect(store / "names.db") as db:
+        db.executescript("CREATE TABLE identity(version INTEGER PRIMARY KEY,key_sha256 BLOB,first_slot INTEGER); CREATE TABLE leases(slot INTEGER PRIMARY KEY,sealed BLOB);")
+        db.execute("INSERT INTO identity VALUES(1,?,8192)", (hashlib.sha256(key).digest(),))
+    hosts = Path(tmp, "hosts.txt")
+    hosts.write_text(f"full:leased.example {wan4} {wan6}\nfull:denied.example {wan4} {wan6}\n")
+    def lookup(name, kind):
+        q = secrets.token_bytes(2) + bytes.fromhex("01000001000000000000")
+        q += b"".join(bytes([len(x)]) + x.encode() for x in name.split(".")) + b"\0" + struct.pack("!HH",kind,1)
+        with socket.create_connection(("127.0.0.1",17962), timeout=5) as sock:
+            sock.sendall(struct.pack("!H",len(q))+q)
+            with sock.makefile("rb") as r:
+                wire=r.read(struct.unpack("!H",r.read(2))[0])
+        assert wire[:2] == q[:2] and wire[3]&15 == 0 and int.from_bytes(wire[6:8],"big")==1
+        address=ipaddress.ip_address(wire[-(4 if kind==1 else 16):])
+        assert address in ipaddress.ip_network("198.19.0.0/16" if kind==1 else "fd53:484f:4e4b:1::/112")
+        return str(address)
     cfg = Path(tmp, "config.dae")
     cfg.write_text(f"""
 global {{
@@ -132,7 +160,14 @@ group {{
     }}
 }}
 routing {{
+    dip(198.19.0.0/16, fd53:484f:4e4b:1::/112) -> block
+    domain(full: 'denied.example') && dip({wan4}/32, {wan6}/128) -> block
+    domain(keyword: 'leased') -> Test
     fallback: Test
+}}
+dns {{
+    bind: 'tcp+udp://127.0.0.1:17962'
+    use_host: '{hosts}'
 }}
 experimental {{
     native_api {{
@@ -142,7 +177,7 @@ experimental {{
     }}
 }}
 """)
-    engine = subprocess.Popen([binary, "-c", str(cfg)], cwd=tmp)
+    engine = subprocess.Popen([binary, "-c", str(cfg)], cwd=tmp, env=dict(os.environ, HONK_MERLIN_LEASE_DIR=str(store)))
     cleanup.callback(engine.wait)
     cleanup.callback(engine.terminate)
     for _ in range(120):
@@ -157,9 +192,12 @@ experimental {{
         raise TimeoutError("HONK startup")
     gid = next(g["id"] for g in api("groups") if g["name"] == "Test")
     members = {m["name"]: m["id"] for m in api("groups/" + gid)["members"]}
+    leases = [lookup("leased.example", k) for k in (1,28)]
+    for k in (1,28):
+        run(*ns(names[0], sys.executable, "-c", client, lookup("denied.example",k), port, False))
     for selected in ["direct", "block", "direct"]:
         api("groups/" + gid + "/selection", {"member_id": members[selected], "network": "both"})
-        for address in (wan4, wan6):
+        for address in (wan4, wan6, *leases):
             clients = [subprocess.Popen(ns(n, sys.executable, "-c", client, address, port,
                                             selected == "direct")) for n in names[:2]]
             assert [p.wait(timeout=14) for p in clients] == [0, 0], (selected, address)
