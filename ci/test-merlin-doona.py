@@ -35,7 +35,7 @@ routing {{
 dns {{
     bind: 'tcp+udp://127.0.0.1:17962'
     upstream {{
-        local: 'udp://127.0.0.1:18553'
+        local: 'udp://127.0.0.1:18553' -> direct
     }}
     routing {{
         request {{
