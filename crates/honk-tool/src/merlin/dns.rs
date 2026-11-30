@@ -26,6 +26,7 @@ pub(super) struct Options {
 }
 
 pub(super) struct Resolver {
+    ledger: Mutex<fakeip::Ledger>,
     names: Mutex<fakeip::Names>,
     direct: Option<Arc<DohClient>>,
     trusted: HashSet<String>,
@@ -76,7 +77,8 @@ impl Resolver {
             })
             .transpose()?;
         Ok(Some(Arc::new(Self {
-            names: Mutex::new(fakeip::Names::open(path)?),
+            ledger: Mutex::new(fakeip::Ledger::open(path)?),
+            names: Mutex::new(fakeip::Names::new()),
             direct,
             trusted,
         })))
@@ -91,7 +93,40 @@ impl Resolver {
             .context("unknown or expired synthetic address")
     }
 
-    async fn answer(&self, raw: &[u8], udp: bool) -> Vec<u8> {
+    async fn address(self: &Arc<Self>, name: String, ipv6: bool) -> Result<IpAddr> {
+        let table = || {
+            self.names
+                .lock()
+                .map_err(|_| anyhow::anyhow!("name table unavailable"))
+        };
+        if let Some(ip) = table()?.address(&name, ipv6)? {
+            return Ok(ip);
+        }
+        let resolver = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut ledger = resolver
+                .ledger
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ledger unavailable"))?;
+            let table = || {
+                resolver
+                    .names
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("name table unavailable"))
+            };
+            if let Some(ip) = table()?.address(&name, ipv6)? {
+                return Ok(ip);
+            }
+            // Existing mappings remain available while flash commits the next address range.
+            let range = ledger.reserve()?;
+            let mut names = table()?;
+            names.publish(range);
+            names.address(&name, ipv6)?.context("empty address block")
+        })
+        .await?
+    }
+
+    async fn answer(self: &Arc<Self>, raw: &[u8], udp: bool) -> Vec<u8> {
         let id = raw.get(..2).unwrap_or(&[0, 0]);
         let make = |rcode: u8| {
             let h = vec![
@@ -179,12 +214,9 @@ impl Resolver {
                 _ => reply(2),
             };
         }
-        let ip = self
-            .names
-            .lock()
-            .ok()
-            .and_then(|mut t| t.address(&name, kind == 28).ok());
-        let Some(ip) = ip else { return reply(2) };
+        let Ok(ip) = self.address(name, kind == 28).await else {
+            return reply(2);
+        };
         let mut h = reply(0);
         h[7] = 1;
         h.extend_from_slice(&[0xc0, 12, 0, kind as u8, 0, 1, 0, 0, 0, 30]);
@@ -214,7 +246,7 @@ impl Resolver {
                     let (resolver,udp,q)=(self.clone(),udp.clone(),buf[..n].to_vec());
                     tokio::spawn(async move {let _permit=permit;let ans=resolver.answer(&q,true).await;let _=udp.send_to(&ans,peer).await;});
                 }
-                client=tcp.accept()=>{
+                client=accept_client(&tcp)=>{
                     let (mut stream,_)=client?;
                     let Ok(permit)=workers.clone().try_acquire_owned() else {continue};
                     let resolver=self.clone();

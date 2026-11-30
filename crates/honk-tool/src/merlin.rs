@@ -264,6 +264,17 @@ pub async fn run(args: Args) -> Result<()> {
         .nth(args.node_index)
         .context("node index outside subscription")?;
     let protocol = node.protocol();
+    if args.dns.fakeip_dns_port.is_some() {
+        ensure!(
+            !matches!(
+                protocol,
+                honk_config::types::NodeProtocol::Direct
+                    | honk_config::types::NodeProtocol::Block
+                    | honk_config::types::NodeProtocol::Chain
+            ),
+            "a concrete proxy node is required for selective DNS"
+        );
+    }
     let engine = Arc::new(Engine {
         registry: ProxyRegistry::default_resolver()?,
         udp_flows: Arc::new(Semaphore::new(48)),
@@ -344,17 +355,10 @@ pub async fn run(args: Args) -> Result<()> {
     }
 }
 
-async fn accept(
-    listener: TcpListener,
-    engine: Arc<Engine>,
-    redirect: Option<std::net::SocketAddrV4>,
-    allowed_peer: Ipv4Addr,
-) -> Result<()> {
-    let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
+async fn accept_client(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
     loop {
-        let permit = permits.clone().acquire_owned().await?;
-        let (client, peer) = match listener.accept().await {
-            Ok(accepted) => accepted,
+        match listener.accept().await {
+            Ok(accepted) => return Ok(accepted),
             Err(error)
                 if matches!(
                     error.kind(),
@@ -372,8 +376,21 @@ async fn accept(
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(error),
         };
+    }
+}
+
+async fn accept(
+    listener: TcpListener,
+    engine: Arc<Engine>,
+    redirect: Option<std::net::SocketAddrV4>,
+    allowed_peer: Ipv4Addr,
+) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(MAX_CLIENTS));
+    loop {
+        let permit = permits.clone().acquire_owned().await?;
+        let (client, peer) = accept_client(&listener).await?;
         if redirect.is_some() && peer.ip() != IpAddr::V4(allowed_peer) {
             continue;
         }

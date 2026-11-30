@@ -36,7 +36,7 @@ pub(super) async fn serve(engine: Arc<Engine>, addr: SocketAddr, peer: SocketAdd
     let target = Target { addr, name: None };
     let tcp = async {
         loop {
-            let (mut client, src) = listener.accept().await?;
+            let (mut client, src) = accept_client(&listener).await?;
             if src != peer {
                 continue;
             }
@@ -51,7 +51,13 @@ pub(super) async fn serve(engine: Arc<Engine>, addr: SocketAddr, peer: SocketAdd
         let mut outgoing = vec![0; 65535];
         let mut incoming = vec![0; 65535];
         loop {
-            let n = udp.recv(&mut outgoing).await?;
+            let n = match udp.recv(&mut outgoing).await {
+                Ok(n) => n,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
             let Ok(dest) = engine.outbound_target(&target) else {
                 continue;
             };
@@ -65,27 +71,31 @@ pub(super) async fn serve(engine: Arc<Engine>, addr: SocketAddr, peer: SocketAdd
             let Ok(Ok(upstream)) = timeout(DIAL, dial).await else {
                 continue;
             };
-            let mut send = Some(n);
-            loop {
-                if let Some(n) = send.take()
-                    && !matches!(
-                        timeout(DIAL, upstream.send_packet_confirmed(&outgoing[..n])).await,
-                        Ok(Ok(_))
-                    )
-                {
-                    break;
+            let activity = udp::Activity::new();
+            let send = async {
+                let mut length = n;
+                loop {
+                    timeout(DIAL, upstream.send_packet_confirmed(&outgoing[..length])).await??;
+                    activity.touch();
+                    length = udp.recv(&mut outgoing).await?;
                 }
-                tokio::select! {
-                    n=udp.recv(&mut outgoing)=>send=Some(n?),
-                    reply=upstream.recv_packet(&mut incoming)=>{
-                        let Ok((n,from))=reply else {break};
-                        if from.port()==addr.port() && (dest.name.is_some() || from==addr) {
-                            udp.send(&incoming[..n]).await?;
-                        }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            };
+            let receive = async {
+                loop {
+                    let (length, from) = upstream.recv_packet(&mut incoming).await?;
+                    if from.port() == addr.port() && (dest.name.is_some() || from == addr) {
+                        udp.send(&incoming[..length]).await?;
+                        activity.touch();
                     }
-                    _=tokio::time::sleep(Duration::from_secs(45))=>break,
                 }
-            }
+                #[allow(unreachable_code)]
+                Ok::<(), anyhow::Error>(())
+            };
+            // Preserve partial protocol frames while the client sends in the other direction.
+            // Peer errors end this flow; the DNS and SOCKS listeners stay live.
+            tokio::select! {_=send=>{},_=receive=>{},_=activity.expired(Duration::from_secs(45))=>{}}
         }
         #[allow(unreachable_code)]
         Ok::<(), anyhow::Error>(())

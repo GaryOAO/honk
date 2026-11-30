@@ -14,22 +14,22 @@ const IDLE: Duration = Duration::from_secs(90);
 const MAX_TARGETS: usize = 16;
 
 // Coarse monotonic timestamps let both traffic directions renew a lease without a timer per packet.
-struct Activity {
+pub(super) struct Activity {
     start: Instant,
     last_ms: AtomicU64,
 }
 impl Activity {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             start: Instant::now(),
             last_ms: AtomicU64::new(0),
         }
     }
-    fn touch(&self) {
+    pub(super) fn touch(&self) {
         self.last_ms
             .fetch_max(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
-    async fn expired(&self, idle: Duration) {
+    pub(super) async fn expired(&self, idle: Duration) {
         loop {
             let last = self.last_ms.load(Ordering::Relaxed);
             let end = self.start + Duration::from_millis(last) + idle;
@@ -67,9 +67,16 @@ async fn flow(
     association: Arc<Activity>,
 ) -> Result<()> {
     let recovered = engine.outbound_target(&target)?;
-    let synthetic = engine.resolver.is_some()
-        && target.name.is_none()
-        && fakeip::slot(target.addr.ip()).is_some();
+    let synthetic = if engine.resolver.is_some() {
+        target
+            .name
+            .as_deref()
+            .map_or(Some(target.addr.ip()), |name| name.parse::<IpAddr>().ok())
+            .filter(|ip| fakeip::slot(*ip).is_some())
+            .map(|ip| SocketAddr::new(ip, target.addr.port()))
+    } else {
+        None
+    };
     let upstream = timeout(
         DIAL,
         engine.registry.dial_udp_transport_runtime(
@@ -93,11 +100,11 @@ async fn flow(
         let mut buf = vec![0; 65535];
         loop {
             let (n, peer) = upstream.recv_packet(&mut buf).await?;
-            let reply_peer = if synthetic {
+            let reply_peer = if let Some(addr) = synthetic {
                 if peer.port() != target.addr.port() {
                     continue;
                 }
-                target.addr
+                addr
             } else {
                 peer
             };

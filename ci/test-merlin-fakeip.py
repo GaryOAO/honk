@@ -74,10 +74,10 @@ async def check(binary, tmp):
                           + str(server.sockets[0].getsockname()[1]) + "}\n")
 
         @contextlib.asynccontextmanager
-        async def listener(*extra):
+        async def listener(*extra, ledger="ledger"):
             proc = await asyncio.create_subprocess_exec(binary, "merlin", "--source", str(source),
                 "--node-index", "0", "--port", "0", "--fakeip-dns-port", "18753",
-                "--fakeip-ledger", str(directory / "ledger"), "--direct-name","trusted.example",
+                "--fakeip-ledger", str(directory / ledger), "--direct-name","trusted.example",
                 "--direct-doh","1.1.1.1",*extra, stderr=asyncio.subprocess.PIPE)
             try:
                 line = (await proc.stderr.readline()).decode()
@@ -85,7 +85,8 @@ async def check(binary, tmp):
                 yield int(line.split("127.0.0.1:")[1].split()[0])
             finally:
                 if proc.returncode is None:
-                    proc.terminate()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
                 await proc.wait()
 
         async with listener() as port:
@@ -112,6 +113,10 @@ async def check(binary, tmp):
                     packet = b"\0\0\0" + addr(address, 5301) + b"payload"
                     await loop.sock_sendto(sock, packet, ("127.0.0.1", bound))
                     assert (await loop.sock_recvfrom(sock,4096))[0] == packet
+                    text = str(address).encode("ascii")
+                    wire = bytes([3, len(text)]) + text + struct.pack("!H", 5301)
+                    await loop.sock_sendto(sock, b"\0\0\0" + wire + b"payload", ("127.0.0.1", bound))
+                    assert (await loop.sock_recvfrom(sock, 4096))[0] == packet
             writer.close()
         async with listener() as port:
             assert (await dns(18753,"fresh.example"))[1] != ip
@@ -125,6 +130,46 @@ async def check(binary, tmp):
                 w.close()
             assert before == names
         assert (directory/"ledger").read_bytes() == b"++"
+
+        for version, peer, target in [(4, "127.0.0.1", "198.19.0.1"), (6, "::1", "fd53:484f:4e4b::1")]:
+            family = socket.AF_INET if version == 4 else socket.AF_INET6
+            subnet = f"{target}/{32 if version == 4 else 128}"
+            subprocess.run(["ip", "addr", "add", subnet, "dev", "lo"], check=True)
+            ledger = f"pinned{version}"
+            (directory / ledger).touch(mode=0o600)
+            fmt = lambda ip, port: f"[{ip}]:{port}" if version == 6 else f"{ip}:{port}"
+            async with listener("--pinned-target", fmt(target, 8801), "--pinned-peer", fmt(peer, 23881), ledger=ledger):
+                _, ip = await dns(18753, "pinned.example", 1 if version == 4 else 28)
+                assert str(ip) == target
+                r, w = await asyncio.open_connection(target, 8801, local_addr=(peer, 23881))
+                w.write(b"honk")
+                assert await r.readexactly(4) == b"honk" and names[-1] == (1, "pinned.example", 8801)
+                w.close()
+                await w.wait_closed()
+                with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                    sock.setblocking(False)
+                    sock.bind((peer, 23881))
+                    for payload in (b"first", b"second"):
+                        await loop.sock_sendto(sock, payload, (target, 8801))
+                        data, src = await loop.sock_recvfrom(sock, 256)
+                        assert data == payload and src[:2] == (target, 8801)
+                assert (await dns(18753, "pinned.example", 1 if version == 4 else 28))[1] == ip
+
+        for ledger, contents in (("corrupt", b"broken"), ("exhausted", b"+" * 256)):
+            (directory / ledger).touch(mode=0o600)
+            (directory / ledger).write_bytes(contents)
+        try:
+            async with listener(ledger="corrupt"):
+                raise RuntimeError("accepted corrupt ledger")
+        except AssertionError as err:
+            assert "invalid allocation ledger" in str(err)
+        async with listener(ledger="exhausted"):
+            assert await dns(18753, "full.example") == (2, None)
+            try:
+                async with listener(ledger="exhausted"):
+                    raise RuntimeError("accepted shared ledger")
+            except AssertionError as err:
+                assert "lock Merlin allocation ledger" in str(err)
 
 
 if __name__ == "__main__":
