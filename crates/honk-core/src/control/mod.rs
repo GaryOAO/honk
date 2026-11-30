@@ -20,6 +20,8 @@ use nfqueue_runtime::{
 #[cfg(feature = "ebpf")]
 use nfqueue_runtime::{NfqueueRuntime, NfqueueRuntimeEvent, wait_nfqueue_event};
 mod lifecycle;
+mod merlin_netfilter;
+use merlin_netfilter::MERLIN_NETFILTER;
 pub mod packet_sniffer;
 mod preconnect;
 mod probers;
@@ -91,7 +93,6 @@ use tracing::{debug, error, info, trace, warn};
 mod commands;
 
 pub use client::ControlClient;
-pub use sockets::get_original_dst;
 pub(crate) use commands::{ControlCommand, ReloadOutcome, ReloadReply};
 use connection::*;
 use probers::*;
@@ -100,6 +101,7 @@ pub(crate) use reload::restart_required_fields;
 use reload::*;
 pub(crate) use reload::{LogFiles, StartupDowngrades};
 pub(crate) use resource_budget::{MAX_EFFECTIVE_NOFILE, ResourceBudget};
+pub use sockets::get_original_dst;
 use sockets::*;
 #[cfg(all(test, feature = "native-api"))]
 pub(crate) use tests::reload_harness::ReloadBehavior;

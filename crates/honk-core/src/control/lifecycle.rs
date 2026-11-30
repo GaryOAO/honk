@@ -142,7 +142,7 @@ impl ControlPlane {
             .map(dns_listener::BoundDnsListener::bind)
             .transpose()
             .map_err(|error| anyhow::anyhow!("bind dns.bind listener: {error}"))?;
-        if cfg!(all(feature = "merlin-dns", not(feature = "ebpf"))) {
+        if cfg!(all(feature = "merlin-dns", not(feature = "ebpf"))) && !MERLIN_NETFILTER {
             return Ok(BoundListeners {
                 tcp4: None,
                 tcp6: None,
@@ -152,8 +152,13 @@ impl ControlPlane {
                 nfqueue_enabled: false,
             });
         }
-        let tcp4_addr = SocketAddr::new("0.0.0.0".parse()?, tproxy_port);
-        let tcp6_addr = SocketAddr::new("::".parse()?, tproxy_port);
+        let (ip4, ip6) = if MERLIN_NETFILTER {
+            ("127.0.0.1", "::1")
+        } else {
+            ("0.0.0.0", "::")
+        };
+        let tcp4_addr = SocketAddr::new(ip4.parse()?, tproxy_port);
+        let tcp6_addr = SocketAddr::new(ip6.parse()?, tproxy_port);
         let udp4_addr = tcp4_addr;
         let udp6_addr = tcp6_addr;
 
@@ -188,7 +193,7 @@ impl ControlPlane {
         // into one of UDP_LISTENER_COUNT sockets per family (sk_lookup.rs);
         // each socket gets its own receive loop task below, so flows drain
         // in parallel across runtime workers.
-        const UDP_LISTENER_COUNT: usize = 4;
+        const UDP_LISTENER_COUNT: usize = if MERLIN_NETFILTER { 1 } else { 4 };
         let udp4_sockets: Vec<Arc<UdpSocket>> =
             bind_tproxy_udp_listeners(udp4_addr, UDP_LISTENER_COUNT)?
                 .into_iter()
@@ -356,7 +361,7 @@ impl ControlPlane {
 
     async fn prepare_epoch(&mut self, listeners: BoundListeners) -> anyhow::Result<RuntimeEpoch> {
         use std::os::fd::AsRawFd;
-        if let Some(tcp4) = listeners.tcp4.as_ref() {
+        if !MERLIN_NETFILTER && let Some(tcp4) = listeners.tcp4.as_ref() {
             let tcp4 = tcp4.as_raw_fd();
             let tcp6 = listeners.tcp6.as_ref().map(AsRawFd::as_raw_fd);
             let udp4: Vec<_> = listeners
@@ -557,7 +562,7 @@ impl ControlPlane {
         {
             queue.pending.open_admission();
         }
-        if epoch.listeners.tcp4.is_some() {
+        if !MERLIN_NETFILTER && epoch.listeners.tcp4.is_some() {
             self.ebpf.write().await.set_datapath_ready(true)?;
         }
         self.drain_tracker.stop_rejecting();

@@ -317,14 +317,14 @@ struct FlowPin {
 }
 
 impl FlowPin {
-    fn new(pins: Arc<TcpFlowPins>, key: TcpFlowKey, kernel: crate::ebpf::TcpPin) -> Self {
+    fn new(pins: Arc<TcpFlowPins>, key: TcpFlowKey, kernel: Option<crate::ebpf::TcpPin>) -> Self {
         pins.retain(key);
         Self {
             local: Some(LocalPin {
                 pins,
                 key: Some(key),
             }),
-            kernel: Some(kernel),
+            kernel,
         }
     }
 
@@ -358,7 +358,7 @@ pub(in crate::control) struct RetireAck {
 pub(in crate::control) struct TcpFlowGuard {
     stream: Option<TcpStream>,
     pub(in crate::control) tuples: TuplesKey,
-    pub(in crate::control) incarnation: u64,
+    pub(in crate::control) incarnation: Option<u64>,
     pin: FlowPin,
     retirement: Arc<crate::control::retirement_worker::RetirementPort>,
     tracker: Arc<ConnectionTracker>,
@@ -370,18 +370,18 @@ impl TcpFlowGuard {
     pub(in crate::control) fn new(
         stream: TcpStream,
         tuples: TuplesKey,
-        incarnation: u64,
+        incarnation: impl Into<Option<u64>>,
         pins: Arc<TcpFlowPins>,
         tracker: Arc<ConnectionTracker>,
         retirement: Arc<crate::control::retirement_worker::RetirementPort>,
-        kernel: crate::ebpf::TcpPin,
+        kernel: impl Into<Option<crate::ebpf::TcpPin>>,
     ) -> Self {
         let pin_key = TcpFlowKey::from_tuples(&tuples);
         Self {
             stream: Some(stream),
             tuples,
-            incarnation,
-            pin: FlowPin::new(pins, pin_key, kernel),
+            incarnation: incarnation.into(),
+            pin: FlowPin::new(pins, pin_key, kernel.into()),
             retirement,
             tracker,
             tracker_id: None,
@@ -652,6 +652,18 @@ impl ControlPlaneHandle {
         #[cfg(feature = "native-api")] observation: &ConnectionObservation,
     ) -> anyhow::Result<(TcpFlowGuard, Option<HandoffResult>)> {
         use std::os::fd::AsFd;
+        if MERLIN_NETFILTER {
+            let flow = TcpFlowGuard::new(
+                stream,
+                tuples,
+                None,
+                Arc::clone(&self.tcp_flow_pins),
+                Arc::clone(&self.connection_tracker),
+                Arc::clone(&self.retirement),
+                None,
+            );
+            return Ok((flow, None));
+        }
         let mut retries = Self::CHILD_PROOF_RETRIES;
         let (backend, adoption) = loop {
             let backend = self.ebpf.read().await;

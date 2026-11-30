@@ -197,10 +197,11 @@ impl ControlPlaneHandle {
         handoff: Option<&HandoffResult>,
         reroute_by_sniffed_domain: bool,
     ) -> bool {
-        reroute_by_sniffed_domain
-            || handoff
-                .map(|handoff| handoff.outbound == OutboundIndex::ControlPlaneRouting as u8)
-                .unwrap_or(true)
+        !MERLIN_NETFILTER
+            && (reroute_by_sniffed_domain
+                || handoff
+                    .map(|handoff| handoff.outbound == OutboundIndex::ControlPlaneRouting as u8)
+                    .unwrap_or(true))
     }
 
     pub(super) async fn prepare_routing(

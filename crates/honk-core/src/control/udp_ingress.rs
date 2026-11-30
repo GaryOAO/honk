@@ -250,7 +250,19 @@ impl UdpLoopState {
         recv_meta: &UdpRecvMeta,
         enqueued_at: u32,
     ) {
-        let destination = if self.requires_dns_route_mark {
+        let destination = if MERLIN_NETFILTER {
+            recv_meta
+                .original_dst_cmsg
+                .filter(|dst| {
+                    merlin_netfilter::internet_destination(*dst)
+                        && dst.is_ipv4() == src_addr.is_ipv4()
+                        && recv_meta.packet_dst_ip == Some(dst.ip())
+                })
+                .map(|address| UdpOriginalDst {
+                    address,
+                    validated_dns: None,
+                })
+        } else if self.requires_dns_route_mark {
             recv_meta
                 .original_dst_cmsg
                 .filter(|address| !address.ip().is_unspecified())
@@ -282,7 +294,7 @@ impl UdpLoopState {
             )
             .await
         } else {
-            let validated_dns = if original_dst.port() == 53 {
+            let validated_dns = if !MERLIN_NETFILTER && original_dst.port() == 53 {
                 destination
                     .validated_dns
                     .or_else(|| validate_exact_dns_query(data))
@@ -500,13 +512,13 @@ impl UdpLoopState {
             return UdpSlowPathWork::Done;
         }
         let expected_epoch = expected_epoch.unwrap_or_else(|| self.udp_pool.initialization_epoch());
-        let backend =
-            if honk_ebpf_common::conn::is_stateless_udp_ports(src_addr.port(), original_dst.port())
-            {
-                None
-            } else {
-                Some(self.handle.ebpf.read().await)
-            };
+        let backend = if MERLIN_NETFILTER
+            || honk_ebpf_common::conn::is_stateless_udp_ports(src_addr.port(), original_dst.port())
+        {
+            None
+        } else {
+            Some(self.handle.ebpf.read().await)
+        };
         let owner = if let Some(backend) = backend.as_ref() {
             let key = crate::control::connection::build_tuples_key(
                 original_dst.ip(),

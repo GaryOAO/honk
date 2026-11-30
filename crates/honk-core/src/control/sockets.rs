@@ -47,7 +47,7 @@ pub(super) fn bind_tproxy_tcp(
             build_tproxy_tcp(addr, true)
         });
     }
-    build_tproxy_tcp(addr, false)
+    build_tproxy_tcp(addr, MERLIN_NETFILTER)
 }
 
 /// Whether the daens namespace is fully set up (FD-owned namespace +
@@ -152,7 +152,7 @@ pub(super) fn bind_tproxy_udp_listeners(
         });
     }
     (0..count)
-        .map(|_| build_tproxy_udp(addr, true, false))
+        .map(|_| build_tproxy_udp(addr, true, MERLIN_NETFILTER))
         .collect()
 }
 
@@ -213,7 +213,9 @@ fn build_tproxy_udp(
     {
         if transparent {
             set_ip_transparent(&socket, addr.is_ipv6())?;
-            set_so_recvmark(&socket)?;
+            if !MERLIN_NETFILTER {
+                set_so_recvmark(&socket)?;
+            }
             if addr.is_ipv4() {
                 nix::sys::socket::setsockopt(
                     &socket,
@@ -358,7 +360,12 @@ fn build_udp_reply_socket(original_dst: SocketAddr) -> io::Result<UdpSocket> {
     socket.set_reuse_address(true)?;
 
     #[cfg(target_os = "linux")]
-    set_ip_transparent(&socket, original_dst.is_ipv6())?;
+    {
+        set_ip_transparent(&socket, original_dst.is_ipv6())?;
+        if MERLIN_NETFILTER {
+            set_so_mark(&socket, honk_outbound::util::bypass_mark())?;
+        }
+    }
 
     socket.bind(&original_dst.into())?;
     UdpSocket::from_std(socket.into())

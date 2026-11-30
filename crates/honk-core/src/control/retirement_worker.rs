@@ -49,6 +49,9 @@ impl Retirement {
     }
 
     fn request(&self, pins: &TcpFlowPins, now_ns: Option<u64>) -> Option<RetireRequest<'static>> {
+        if MERLIN_NETFILTER {
+            return None;
+        }
         let request = match self {
             Self::Udp(removal) if removal.reason == RemovalReason::UserspaceEndpointRetired => {
                 RetireRequest {
@@ -69,7 +72,7 @@ impl Retirement {
             Self::Tcp(retirement) => RetireRequest {
                 key: retirement.flow.tuples,
                 kind: RetireKind::Tcp {
-                    incarnation: retirement.flow.incarnation,
+                    incarnation: retirement.flow.incarnation?,
                 },
             },
             Self::Hint(hint) => RetireRequest {

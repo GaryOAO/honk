@@ -205,7 +205,7 @@ impl ControlPlaneHandle {
             return Ok(());
         }
 
-        let (handoff, original_group) = if raw_dns_route.is_some() {
+        let (handoff, original_group) = if MERLIN_NETFILTER || raw_dns_route.is_some() {
             (None, None)
         } else {
             let tuples = build_tuples_key(
@@ -233,7 +233,10 @@ impl ControlPlaneHandle {
             }
             handoff
         });
-        observation.handoff(handoff.as_ref(), raw_dns_route.is_none());
+        observation.handoff(
+            handoff.as_ref(),
+            !MERLIN_NETFILTER && raw_dns_route.is_none(),
+        );
         let skip_sniff = matches!(dial_mode, DialMode::Ip)
             || handoff.as_ref().is_some_and(|ho| {
                 ho.must != 0

@@ -122,32 +122,41 @@ impl ControlPlaneHandle {
     ) -> anyhow::Result<()> {
         debug!("TPROXY TCP connection from {}", client_addr);
 
-        let original_dst = match get_original_dst(&stream) {
-            Ok(d) => d,
-            Err(e) => {
-                // When the eBPF datapath delivers the SYN directly with
-                // bpf_sk_assign(), the kernel does not set SO_ORIGINAL_DST.
-                // The transparent socket's local address is the original
-                // destination, so fall back to that.
-                match stream.local_addr() {
-                    Ok(d) => {
-                        trace!(
-                            "SO_ORIGINAL_DST unavailable for {} ({}); using local_addr {}",
-                            client_addr, e, d
-                        );
-                        d
-                    }
-                    Err(le) => {
-                        debug!(
-                            "Failed to get original destination for {}: {}; local_addr also failed: {}",
-                            client_addr, e, le
-                        );
-                        return Err(anyhow::anyhow!(
-                            "original destination unavailable for {}: {} (local_addr: {})",
-                            client_addr,
-                            e,
-                            le
-                        ));
+        let original_dst = if MERLIN_NETFILTER {
+            let dst = stream.local_addr()?;
+            anyhow::ensure!(
+                merlin_netfilter::internet_destination(dst),
+                "invalid netfilter TCP destination"
+            );
+            dst
+        } else {
+            match get_original_dst(&stream) {
+                Ok(d) => d,
+                Err(e) => {
+                    // When the eBPF datapath delivers the SYN directly with
+                    // bpf_sk_assign(), the kernel does not set SO_ORIGINAL_DST.
+                    // The transparent socket's local address is the original
+                    // destination, so fall back to that.
+                    match stream.local_addr() {
+                        Ok(d) => {
+                            trace!(
+                                "SO_ORIGINAL_DST unavailable for {} ({}); using local_addr {}",
+                                client_addr, e, d
+                            );
+                            d
+                        }
+                        Err(le) => {
+                            debug!(
+                                "Failed to get original destination for {}: {}; local_addr also failed: {}",
+                                client_addr, e, le
+                            );
+                            return Err(anyhow::anyhow!(
+                                "original destination unavailable for {}: {} (local_addr: {})",
+                                client_addr,
+                                e,
+                                le
+                            ));
+                        }
                     }
                 }
             }
@@ -186,10 +195,10 @@ impl ControlPlaneHandle {
                         &observation,
                     )
                     .await?;
-                observation.handoff(handoff.as_ref(), true);
+                observation.handoff(handoff.as_ref(), !MERLIN_NETFILTER);
                 observation.routing_started();
 
-                let pinned_dns_route = if original_dst.port() == 53 {
+                let pinned_dns_route = if !MERLIN_NETFILTER && original_dst.port() == 53 {
                     let handoff = handoff.as_ref().ok_or_else(|| {
                         anyhow::anyhow!("transparent TCP DNS has no routing handoff")
                     })?;
