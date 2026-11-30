@@ -45,6 +45,7 @@ fn address(id: u16, v6: bool) -> IpAddr {
 
 #[derive(Default)]
 struct Names {
+    first: u16,
     by_id: Vec<Arc<str>>,
     by_name: HashMap<Arc<str>, u16>,
 }
@@ -52,7 +53,7 @@ struct Names {
 impl Names {
     fn insert(&mut self, id: u16, name: Arc<str>) -> Result<()> {
         ensure!(
-            usize::from(id) == usize::from(FIRST) + self.by_id.len() && id <= LAST,
+            usize::from(id) == usize::from(self.first) + self.by_id.len() && id <= LAST,
             "invalid lease sequence"
         );
         ensure!(!self.by_name.contains_key(&name), "duplicate lease name");
@@ -77,10 +78,10 @@ impl Leases {
         self.trusted.contains(name)
     }
     pub(crate) fn lookup(&self, id: u16) -> Option<String> {
-        self.names
-            .read()
+        let names = self.names.read();
+        names
             .by_id
-            .get(usize::from(id.checked_sub(FIRST)?))
+            .get(usize::from(id.checked_sub(names.first)?))
             .map(ToString::to_string)
     }
     pub(crate) async fn assign(&self, name: String, v6: bool) -> Result<IpAddr> {
@@ -120,6 +121,9 @@ pub(crate) fn initialize() -> Result<()> {
     for name in ["key", "names.db", "trusted"] {
         private(&dir.join(name), false)?;
     }
+    let lock = std::fs::File::open(dir.join("key"))?;
+    lock.try_lock()
+        .context("another HONK owns this lease directory")?;
     let key = std::fs::read(dir.join("key"))?;
     let cipher =
         Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow::anyhow!("invalid lease key"))?;
@@ -140,7 +144,30 @@ pub(crate) fn initialize() -> Result<()> {
         Sha256::digest(&key)[..] == fingerprint[..],
         "lease key mismatch"
     );
-    let mut names = Names::default();
+    let first: u16 = db.query_row("SELECT first_slot FROM identity WHERE version=1", [], |r| {
+        r.get(0)
+    })?;
+    ensure!((FIRST..=LAST).contains(&first), "invalid reserved range");
+    let legacy = if let Some(path) = std::env::var_os("HONK_MERLIN_LEGACY_LEDGER") {
+        let path = Path::new(&path);
+        private(path, false)?;
+        let owner = std::fs::File::open(path)?;
+        owner
+            .try_lock()
+            .context("legacy HONK allocator is active")?;
+        let reserved = std::fs::read(path)?;
+        ensure!(
+            reserved.iter().all(|b| *b == b'+') && reserved.len() * 256 <= usize::from(first),
+            "legacy addresses overlap the new lease range"
+        );
+        Some(owner)
+    } else {
+        None
+    };
+    let mut names = Names {
+        first,
+        ..Names::default()
+    };
     {
         let mut stmt = db.prepare("SELECT slot,sealed FROM leases ORDER BY slot")?;
         let mut rows = stmt.query([])?;
@@ -175,6 +202,7 @@ pub(crate) fn initialize() -> Result<()> {
     std::thread::Builder::new()
         .name("merlin-leases".into())
         .spawn(move || {
+            let _exclusive_owners = (lock, legacy);
             while let Some(first) = rx.blocking_recv() {
                 let mut batch = vec![first];
                 while batch.len() < 64 {
@@ -217,7 +245,7 @@ fn commit(
             let id = if let Some(id) = previous {
                 id
             } else {
-                let next = usize::from(FIRST) + current.by_id.len() + inserted.len();
+                let next = usize::from(current.first) + current.by_id.len() + inserted.len();
                 if next > usize::from(LAST) {
                     continue;
                 }

@@ -6,6 +6,7 @@ use crate::dns::{
 };
 use anyhow::{Result, ensure};
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 fn host(wire: &[u8]) -> Option<String> {
     let mut input = wire;
@@ -66,6 +67,14 @@ fn positive(packet: &[u8], name: &str, kind: u16) -> Result<bool> {
             continue;
         }
         if ty == kind && length == if kind == 1 { 4 } else { 16 } {
+            let ip = if kind == 1 {
+                IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[data..cursor])?))
+            } else {
+                IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[data..cursor])?))
+            };
+            if super::synthetic(ip) || !super::internet_destination(SocketAddr::new(ip, 1)) {
+                return Ok(false);
+            }
             owners.insert(owner);
         } else if ty == 5 {
             let (alias, end) = parse_name(packet, data)?;
@@ -100,18 +109,42 @@ pub(crate) async fn rewrite(leases: &Leases, raw: &[u8], reply: &[u8]) -> Result
         return Ok(None);
     }
     let kind = query.qtype().context("missing query type")?.get();
-    if !matches!(kind, 1 | 28 | 64 | 65) {
-        return Ok(None);
-    }
-    if reply.get(3).is_none_or(|flags| flags & 15 != 0) {
-        return Ok(None);
-    }
     let mut empty = make_empty_response(raw, &query);
+    ensure!(reply.len() >= 12, "short DNS response");
     if reply[2] & 2 != 0 {
         empty[2] |= 2;
         return Ok(Some(empty));
     }
-    if matches!(kind, 64 | 65) || !positive(reply, &name, kind)? {
+    if reply[3] & 15 != 0 {
+        empty[3] = (empty[3] & 0xf0) | (reply[3] & 15);
+        return Ok(Some(empty));
+    }
+    if matches!(kind, 64 | 65 | 255) {
+        return Ok(Some(empty));
+    }
+    if !matches!(kind, 1 | 28) {
+        // Preserve the requested RRset and its aliases. Drop additional glue,
+        // and never expose an embedded address or HTTPS hint from another RRset.
+        ensure!(field(reply, 4)? == 1, "invalid DNS question count");
+        let (_, end) = parse_name(reply, 12)?;
+        let mut cursor = end + 4;
+        let count = field(reply, 6)?;
+        ensure!(count <= 1024, "oversize DNS answer");
+        for _ in 0..count {
+            let (_, rr) = parse_name(reply, cursor)?;
+            let ty = field(reply, rr)?;
+            if ty != kind && !matches!(ty, 5 | 46) {
+                return Ok(Some(empty));
+            }
+            cursor = rr + 10 + usize::from(field(reply, rr + 8)?);
+            ensure!(cursor <= reply.len(), "invalid RR length");
+        }
+        let mut wire = reply[..cursor].to_vec();
+        wire[8..12].fill(0);
+        wire[3] &= !0x20;
+        return Ok(Some(wire));
+    }
+    if !positive(reply, &name, kind)? {
         return Ok(Some(empty));
     }
     let ip = leases.assign(name, kind == 28).await?;
